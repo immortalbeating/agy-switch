@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import urlsplit
 
 from playwright.sync_api import sync_playwright
 
@@ -46,12 +46,15 @@ class QuotaUITests(unittest.TestCase):
         self.contexts = []
         self.order_requests = []
         self.order_failure = False
+        self.prefs_requests = []
+        self.prefs_failure = False
 
     def tearDown(self):
         for context in self.contexts:
             context.close()
 
-    def open_ui(self, groups, width=360, theme="light", lang="zh", error="", quota_extra=None):
+    def open_ui(self, groups, width=360, theme="light", lang="zh", error="", quota_extra=None,
+                prefs_extra=None):
         context = self.browser.new_context(
             viewport={"width": width, "height": 850}, device_scale_factor=2,
             color_scheme=theme, reduced_motion="reduce", timezone_id="Asia/Shanghai")
@@ -67,6 +70,8 @@ class QuotaUITests(unittest.TestCase):
         payload = {"accounts": [account], "current_id": "fixture-account", "live_email": None,
                    "ide_email": None, "creds_email": None, "ide_running": False,
                    "ide_path": "", "creds_path": ""}
+        prefs = {"theme": theme, "lang": lang, "close_to_tray": True}
+        prefs.update(prefs_extra or {})
 
         def route(request):
             path = urlsplit(request.request.url).path
@@ -75,9 +80,18 @@ class QuotaUITests(unittest.TestCase):
             elif path == "/api/state":
                 request.fulfill(json=payload)
             elif path == "/api/prefs":
-                request.fulfill(json={"theme": theme, "lang": lang, "close_to_tray": True})
+                if request.request.method == "POST":
+                    values = request.request.post_data_json
+                    self.prefs_requests.append(values)
+                    if self.prefs_failure:
+                        request.fulfill(status=500, json={"error": "fixture save failed"})
+                    else:
+                        prefs.update(values)
+                        request.fulfill(json={"ok": True})
+                else:
+                    request.fulfill(json=prefs)
             elif path == "/api/quota":
-                account_id = parse_qs(urlsplit(request.request.url).query).get("id", ["fixture-account"])[0]
+                account_id = request.request.post_data_json["id"]
                 request.fulfill(json=next(item for item in payload["accounts"] if item["id"] == account_id))
             elif path == "/api/switch":
                 account_id = request.request.post_data_json["id"]
@@ -116,6 +130,240 @@ class QuotaUITests(unittest.TestCase):
         page.locator(".acc").wait_for()
         self.assertEqual(errors, [])
         return page, payload
+
+    def test_quota_settings_follow_desktop_capability(self):
+        prefs = {"quota_inactive_refresh_hours": 12, "cli_quota_refresh_min": 5}
+        page, payload = self.open_ui(shared_groups(), lang="en", prefs_extra=prefs)
+        page.locator("#btnSettings").click()
+        self.assertTrue(page.locator("#inactiveQuotaSetting").is_hidden())
+        page.get_by_role("button", name="Done", exact=True).click()
+        payload["quota_profiles_supported"] = True
+        page.reload()
+        page.locator("#btnSettings").click()
+        field = page.get_by_role("combobox", name="Refresh other accounts")
+        self.assertEqual(field.input_value(), "12")
+        self.assertIn("other authorized accounts", page.locator("#inactiveQuotaHelp").inner_text())
+        field.select_option("24")
+        page.locator("#toast").filter(has_text="Settings saved").wait_for()
+        self.assertEqual(self.prefs_requests[-1], {"quota_inactive_refresh_hours": 24})
+        self.assertTrue(page.locator("#qr5").evaluate("el => el.classList.contains('on')"))
+        page.locator("#qrOff").click()
+        page.wait_for_function("document.querySelector('#qrOff').classList.contains('on')")
+        self.assertEqual(self.prefs_requests[-1], {"cli_quota_refresh_min": 0})
+
+    def test_authorization_menu_and_success_reuses_returned_quota(self):
+        page, payload = self.open_ui(shared_groups(), lang="en")
+        self.assertEqual(page.locator('[data-action="authorize-quota"]').count(), 0)
+        payload["quota_profiles_supported"] = True
+        page.reload()
+        requests = []
+        account = copy.deepcopy(payload["accounts"][0])
+        account.update(quota_authorized=True, label="stale label", current=False)
+        account["quota"]["fetched_at"] = "2099-01-01T00:00:00Z"
+        account["quota"]["groups"] = three_groups()
+        def authorize(route):
+            requests.append(("start", route.request.post_data_json))
+            route.fulfill(json={"status": "pending"})
+        def status(route):
+            requests.append(("status", route.request.post_data_json))
+            route.fulfill(json={"status": "authorized", "account": account})
+        def refresh(route):
+            requests.append(("refresh", route.request.post_data_json))
+            route.fulfill(json=account)
+        page.route("**/api/quota/authorize", authorize)
+        page.route("**/api/quota/auth_status", status)
+        page.route("**/api/quota", refresh)
+        page.locator(".acc-menu-toggle").click()
+        self.assertEqual(page.get_by_role("menuitem", name="Authorize quota access").count(), 1)
+        page.get_by_role("menuitem", name="Authorize quota access").click()
+        guide = page.locator("#toast.auth-guide")
+        guide.filter(has_text="Open the link from the terminal in your browser").wait_for()
+        self.assertIn("authorization code or the full redirect URL back into the terminal and press Enter", guide.inner_text())
+        self.assertGreater(guide.evaluate("node => node.clientWidth"), 230)
+        self.assertTrue(guide.evaluate("node => node.scrollWidth <= node.clientWidth"))
+        page.evaluate("authorizeQuota('fixture-account')")
+        page.wait_for_function("state.data.accounts[0].quota_authorized === true", timeout=7000)
+        page.wait_for_function("!quotaAuthorizing.has('fixture-account')", timeout=7000)
+        self.assertEqual(page.locator("#toast.auth-guide").count(), 0)
+        self.assertEqual([kind for kind, _ in requests], ["start", "status"])
+        self.assertTrue(all(data == {"id": "fixture-account"} for _, data in requests))
+        self.assertEqual(page.evaluate("state.data.accounts[0].quota.groups"), account["quota"]["groups"])
+        self.assertEqual(page.evaluate("state.data.accounts[0].label"), "示例账号")
+        self.assertTrue(page.evaluate("state.data.accounts[0].current"))
+        page.locator(".acc-menu-toggle").click()
+        self.assertEqual(page.get_by_role("menuitem", name="Reauthorize quota access").count(), 1)
+
+    def test_authorization_error_and_deleted_account_do_not_refresh(self):
+        page, payload = self.open_ui(shared_groups(), lang="en")
+        payload["quota_profiles_supported"] = True
+        page.reload()
+        page.route("**/api/quota/authorize", lambda route: route.fulfill(status=400, json={"error": "authorization failed"}))
+        page.locator(".acc-menu-toggle").click()
+        page.get_by_role("menuitem", name="Authorize quota access").click()
+        page.locator("#toast").filter(has_text="authorization failed").wait_for()
+        page.unroute("**/api/quota/authorize")
+        pending = []
+        page.route("**/api/quota/authorize", lambda route: pending.append(route))
+        page.locator(".acc-menu-toggle").click()
+        page.get_by_role("menuitem", name="Authorize quota access").click()
+        page.wait_for_function("quotaAuthorizing.has('fixture-account')")
+        page.evaluate("state.data.accounts = []")
+        pending[0].fulfill(json={"status": "pending"})
+        page.wait_for_function("!quotaAuthorizing.has('fixture-account')")
+        self.assertEqual(page.locator(".acc").count(), 0)
+
+    def test_refresh_rejects_other_account_without_overwriting_its_quota(self):
+        page, payload = self.open_ui(shared_groups(), lang="en")
+        other = copy.deepcopy(payload["accounts"][0])
+        other.update(id="other", label="Other", current=False)
+        other["quota"]["groups"] = three_groups()
+        payload["accounts"].append(other)
+        page.reload()
+        requests = []
+        def reject(route):
+            requests.append(route.request.post_data_json)
+            route.fulfill(status=400, json={"error": "Only the logged-in account can be refreshed"})
+        page.route("**/api/quota", reject)
+        page.locator('[data-account-id="other"] .acc-refresh').click()
+        page.locator("#toast").filter(has_text="Only the logged-in account").wait_for()
+        self.assertEqual(requests, [{"id": "other"}])
+        self.assertEqual(page.evaluate("state.data.accounts.find(a => a.id === 'other').quota.groups.length"), 3)
+        self.assertEqual(page.evaluate("state.data.accounts.find(a => a.id === 'fixture-account').quota.groups.length"), 2)
+
+    def test_refresh_all_reports_skipped_accounts(self):
+        page, payload = self.open_ui(shared_groups(), lang="en")
+        page.route("**/api/refresh_all", lambda route: route.fulfill(json={"accounts": [payload["accounts"][0]], "quota_refresh": {"updated_count": 1, "skipped_count": 1, "failed_count": 2}}))
+        page.locator("#btnRefreshAll").click()
+        page.locator("#toast").filter(has_text="Updated 1, skipped 1, failed 2").wait_for()
+
+    def test_batch_merges_multiple_accounts_without_replacing_card_fields(self):
+        page, payload = self.open_ui(shared_groups())
+        other = copy.deepcopy(payload["accounts"][0])
+        other.update(id="other", label="Other", current=False)
+        payload["accounts"].append(other)
+        page.reload()
+        updates = copy.deepcopy(payload["accounts"])
+        for account in updates:
+            account.update(label="stale", current=False)
+            account["quota"]["fetched_at"] = "2099-01-01T00:00:00Z"
+            account["quota"]["groups"] = three_groups()
+        page.route("**/api/refresh_all", lambda route: route.fulfill(json={"accounts": updates, "quota_refresh": {"updated_count": 2, "skipped_count": 0, "failed_count": 0}}))
+        page.locator("#btnRefreshAll").click()
+        page.wait_for_function("!document.querySelector('#btnRefreshAll').disabled")
+        accounts = page.evaluate("state.data.accounts")
+        self.assertEqual([a["label"] for a in accounts], ["示例账号", "Other"])
+        self.assertEqual([a["current"] for a in accounts], [True, False])
+        self.assertEqual([len(a["quota"]["groups"]) for a in accounts], [3, 3])
+
+    def test_busy_single_refresh_waits_then_reuses_original_timestamp(self):
+        page, payload = self.open_ui(shared_groups(), lang="en")
+        original = payload["accounts"][0]["quota"]["fetched_at"]
+        updated = copy.deepcopy(payload["accounts"][0])
+        updated["quota"]["fetched_at"] = "2099-01-01T00:00:00Z"
+        updated["quota"]["groups"] = three_groups()
+        requests = []
+        def respond(route):
+            requests.append(route.request.post_data_json)
+            if len(requests) == 1:
+                route.fulfill(status=409, json={"error": "busy", "code": "quota_busy"})
+            else:
+                route.fulfill(json=updated)
+        page.route("**/api/quota", respond)
+        page.locator(".acc-refresh").click()
+        page.locator("#toast").filter(has_text="Waiting for the previous quota check").wait_for()
+        self.assertTrue(page.locator(".acc-refresh").is_disabled())
+        page.wait_for_function("!document.querySelector('.acc-refresh').disabled", timeout=7000)
+        self.assertEqual(requests, [{"id": "fixture-account"}, {"id": "fixture-account", "after": original}])
+        self.assertEqual(page.evaluate("state.data.accounts[0].quota.groups.length"), 3)
+
+    def test_busy_batch_sends_snapshot_map_and_other_errors_do_not_retry(self):
+        page, payload = self.open_ui(shared_groups(), lang="en")
+        original = payload["accounts"][0]["quota"]["fetched_at"]
+        requests = []
+        def batch(route):
+            requests.append(route.request.post_data_json)
+            if len(requests) == 1:
+                route.fulfill(status=409, json={"error": "busy", "code": "quota_busy"})
+            else:
+                route.fulfill(json={"accounts": payload["accounts"], "quota_refresh": {"updated_count": 1, "skipped_count": 0, "failed_count": 0}})
+        page.route("**/api/refresh_all", batch)
+        page.locator("#btnRefreshAll").click()
+        page.locator("#toast").filter(has_text="Waiting for the previous quota check").wait_for()
+        self.assertTrue(page.locator("#btnRefreshAll").is_disabled())
+        page.wait_for_function("!document.querySelector('#btnRefreshAll').disabled", timeout=7000)
+        self.assertEqual(requests, [{}, {"after": {"fixture-account": original}}])
+        failures = []
+        def fail(route):
+            failures.append(route.request.post_data_json)
+            route.fulfill(status=400, json={"error": "not authorized", "code": "other"})
+        page.route("**/api/quota", fail)
+        page.locator(".acc-refresh").click()
+        page.locator("#toast").filter(has_text="not authorized").wait_for()
+        page.wait_for_function("!document.querySelector('.acc-refresh').disabled")
+        self.assertEqual(failures, [{"id": "fixture-account"}])
+
+    def test_deleted_account_stops_busy_retry(self):
+        page, _ = self.open_ui(shared_groups(), lang="en")
+        requests = []
+        def busy(route):
+            requests.append(route.request.post_data_json)
+            route.fulfill(status=409, json={"error": "busy", "code": "quota_busy"})
+        page.route("**/api/quota", busy)
+        page.locator(".acc-refresh").click()
+        page.locator("#toast").filter(has_text="Waiting for the previous quota check").wait_for()
+        page.evaluate("state.data.accounts = []")
+        page.wait_for_function("!quotaRefreshing.has('fixture-account')", timeout=7000)
+        self.assertEqual(len(requests), 1)
+
+    def test_delayed_quota_responses_preserve_newer_state_and_quota(self):
+        page, payload = self.open_ui(shared_groups())
+        old = copy.deepcopy(payload["accounts"][0])
+        old["quota"]["fetched_at"] = "2026-01-01T00:00:00Z"
+        newer = copy.deepcopy(old)
+        newer["quota"]["fetched_at"] = "2026-12-01T00:00:00Z"
+        newer["quota"]["groups"] = three_groups()
+        pending = []
+        page.route("**/api/quota", lambda route: pending.append(route))
+        with page.expect_request("**/api/quota"):
+            page.locator(".acc-refresh").click()
+        page.wait_for_function("state.data.accounts.length === 1")
+        page.evaluate("""newer => {
+            state.data.accounts[0].label = 'New label';
+            state.data.accounts[0].current = false;
+            state.data.accounts[0].quota = newer.quota;
+        }""", newer)
+        pending[0].fulfill(json=old)
+        page.locator("#toast").filter(has_text="额度已更新").wait_for()
+        account = page.evaluate("state.data.accounts[0]")
+        self.assertEqual(account["label"], "New label")
+        self.assertFalse(account["current"])
+        self.assertEqual(account["quota"]["groups"], newer["quota"]["groups"])
+
+        # A stale normal state poll also must not roll the quota back.
+        payload["accounts"][0] = old
+        page.evaluate("loadState()")
+        page.wait_for_function("state.data.accounts[0].label !== 'New label'")
+        self.assertEqual(page.evaluate("state.data.accounts[0].quota.groups.length"), 3)
+
+    def test_delayed_batch_response_only_merges_its_quota(self):
+        page, payload = self.open_ui(shared_groups())
+        account = copy.deepcopy(payload["accounts"][0])
+        account["quota"]["fetched_at"] = "2099-01-01T00:00:00Z"
+        account["quota"]["groups"] = three_groups()
+        pending = []
+        page.route("**/api/refresh_all", lambda route: pending.append(route))
+        with page.expect_request("**/api/refresh_all"):
+            page.locator("#btnRefreshAll").click()
+        page.evaluate("""() => {
+            state.data.accounts[0].label = 'Changed';
+            state.data.accounts[0].current = false;
+        }""")
+        pending[0].fulfill(json={"accounts": [account], "quota_refresh": {"updated_count": 1, "skipped_count": 0, "failed_count": 0}})
+        page.wait_for_function("!document.querySelector('#btnRefreshAll').disabled")
+        result = page.evaluate("state.data.accounts[0]")
+        self.assertEqual(result["label"], "Changed")
+        self.assertFalse(result["current"])
+        self.assertEqual(result["quota"]["groups"], account["quota"]["groups"])
 
     def test_shared_pools_render_as_rows_and_time_windows_as_columns(self):
         page, _ = self.open_ui(shared_groups())
@@ -229,7 +477,7 @@ class QuotaUITests(unittest.TestCase):
         return page.locator('#list .acc').evaluate_all('es => es.map(e => e.dataset.accountId)')
 
     def order_handle(self, page, account_id):
-        return page.locator(f'.acc-row:has(> .acc[data-account-id="{account_id}"]) > .order-handle')
+        return page.locator(f'.acc[data-account-id="{account_id}"] .avatar-handle')
 
     def test_approved_card_style_and_stable_account_marks(self):
         for theme in ("light", "dark"):
@@ -280,7 +528,8 @@ class QuotaUITests(unittest.TestCase):
     def test_drag_sort_and_active_pin(self):
         page, payload = self.open_ui(three_groups(), width=520)
         self.prepare_order_accounts(page, payload)
-        self.assertEqual(page.locator('.acc-row:has(> .acc.current) > .order-handle').count(), 0)
+        self.assertEqual(page.locator('.acc.current [draggable="true"]').count(), 0)
+        self.assertEqual(page.locator('.order-handle').count(), 0)
         source = self.order_handle(page, '4')
         source.drag_to(page.locator('[data-account-id="0"]'), target_position={"x": 80, "y": 5})
         page.wait_for_function("state.data.account_order?.join() === '4,0,2,1,3'")
@@ -291,11 +540,21 @@ class QuotaUITests(unittest.TestCase):
         self.assertEqual(len(self.order_requests), writes)
         self.assertEqual(self.card_order(page), ['2', '4', '0', '1', '3'])
 
+    def test_avatar_can_drop_on_the_line_between_cards(self):
+        page, payload = self.open_ui(shared_groups(), width=520)
+        self.prepare_order_accounts(page, payload)
+        target = page.locator('[data-account-id="1"]')
+        height = target.bounding_box()['height']
+        self.order_handle(page, '0').drag_to(target, target_position={"x": 80, "y": height + 4}, force=True)
+        page.wait_for_function("state.data.account_order?.join() === '1,0,2,3,4' && !ui.orderSaving")
+        self.assertEqual(self.card_order(page), ['2', '1', '0', '3', '4'])
+        self.assertEqual(page.locator('.dragging,.drop-before,.drop-after,.order-preview').count(), 0)
+
     def test_sort_keyboard_bounds_and_failed_save(self):
         page, payload = self.open_ui(three_groups())
         self.prepare_order_accounts(page, payload)
         first = page.locator('[data-account-id="0"]')
-        self.order_handle(page, '0').click()
+        first.locator('.acc-menu-toggle').click()
         self.assertTrue(first.locator('[data-action="move-up"]').is_disabled())
         page.keyboard.press('Escape')
         grip = self.order_handle(page, '0')
@@ -312,7 +571,7 @@ class QuotaUITests(unittest.TestCase):
         page.wait_for_function("!ui.orderSaving && document.querySelector('#toast').textContent.includes('fixture save failed')")
         self.assertEqual(self.card_order(page), ['2', '1', '3', '0', '4'])
         self.assertEqual(payload['account_order'], ['1', '3', '2', '0', '4'])
-        self.assertEqual(page.locator('.order-handle:disabled').count(), 0)
+        self.assertEqual(page.locator('.avatar-handle[aria-disabled="true"]').count(), 0)
 
     def test_stale_poll_cannot_overwrite_a_completed_reorder(self):
         page, payload = self.open_ui(three_groups())
@@ -353,12 +612,12 @@ class QuotaUITests(unittest.TestCase):
         card.locator('.acc-menu-toggle').click()
         card.locator('[data-action="move-up"]').click()
         page.wait_for_function("state.data.account_order?.join() === '0,1,2,4,3' && !ui.orderSaving")
-        held[0].fulfill(json=snapshot)
+        held[0].fulfill(json={"accounts": [snapshot["accounts"][0]], "quota_refresh": {"updated_count": 1, "skipped_count": 4, "failed_count": 0}})
         page.wait_for_function("!document.querySelector('#btnRefreshAll').disabled")
         self.assertEqual(self.card_order(page), ['2', '0', '1', '4', '3'])
         self.assertEqual(payload['account_order'], ['0', '1', '2', '4', '3'])
 
-    def test_leading_handle_and_compact_collapsed_card(self):
+    def test_avatar_grab_area_removes_gutter_and_preserves_compact_card(self):
         for width in (320, 360, 520):
             with self.subTest(width=width):
                 page, payload = self.open_ui(shared_groups(), width=width)
@@ -372,7 +631,12 @@ class QuotaUITests(unittest.TestCase):
                 self.assertEqual(card.locator('.acc-ghost-actions button:visible').count(), 2)
                 handle = self.order_handle(page, '0').bounding_box()
                 bounds = card.bounding_box()
-                self.assertLessEqual(handle['x'] + handle['width'], bounds['x'] - 1)
+                row = card.locator('..').bounding_box()
+                self.assertAlmostEqual(row['x'], bounds['x'], delta=1)
+                self.assertAlmostEqual(row['width'], bounds['width'], delta=1)
+                self.assertGreater(handle['x'], bounds['x'])
+                self.assertLess(handle['x'] + handle['width'], bounds['x'] + bounds['width'])
+                self.assertEqual(card.locator('.acc-avatar').count(), 1)
                 self.assertLessEqual(bounds['height'], 114)
                 self.assertLessEqual(card.evaluate('e => e.scrollWidth - e.clientWidth'), 1)
                 spacing = card.evaluate('''e => {
@@ -389,6 +653,93 @@ class QuotaUITests(unittest.TestCase):
                     return time.right + 3 > pct.left || pct.right > e.getBoundingClientRect().right + 1;
                 })''')
                 self.assertFalse(overflow)
+
+    def test_avatar_hint_and_keyboard_focus_keep_the_geometric_mark(self):
+        for theme, lang in [('light', 'zh'), ('dark', 'en')]:
+            with self.subTest(theme=theme, lang=lang):
+                page, payload = self.open_ui(shared_groups(), width=320, theme=theme, lang=lang)
+                self.prepare_order_accounts(page, payload)
+                avatar = self.order_handle(page, '0')
+                hint = page.locator('[data-account-id="0"] .avatar-hint')
+                geometry = avatar.inner_html()
+                original = avatar.bounding_box()
+                self.assertFalse(hint.is_visible())
+                avatar.hover()
+                hint.wait_for(state='visible')
+                self.assertEqual(avatar.inner_html(), geometry)
+                self.assertEqual(avatar.bounding_box(), original)
+                self.assertEqual(avatar.evaluate('e => getComputedStyle(e).cursor'), 'grab')
+                self.assertEqual(avatar.get_attribute('aria-describedby'), hint.get_attribute('id'))
+                self.assertEqual(avatar.get_attribute('aria-keyshortcuts'), 'Alt+ArrowUp Alt+ArrowDown')
+                hint_bounds = hint.bounding_box()
+                self.assertGreaterEqual(hint_bounds['x'], 0)
+                self.assertLessEqual(hint_bounds['x'] + hint_bounds['width'], 320)
+                page.keyboard.press('Escape')
+                hint.wait_for(state='hidden')
+                page.mouse.move(310, 0)
+                page.keyboard.press('Tab')
+                avatar.focus()
+                hint.wait_for(state='visible')
+                self.assertEqual(page.locator('.acc.current .avatar-handle').count(), 0)
+                self.assertEqual(page.locator('.acc.current .acc-avatar').get_attribute('draggable'), None)
+                page.set_viewport_size({'width': 320, 'height': 520})
+                page.evaluate('''() => {
+                    const avatar = document.querySelector('[data-account-id="0"] .avatar-handle');
+                    const header = document.querySelector('.header-wrap').getBoundingClientRect();
+                    window.scrollBy(0, avatar.getBoundingClientRect().top - header.bottom - 4);
+                }''')
+                page.wait_for_function("document.querySelector('[data-account-id=\"0\"] .avatar-grab-wrap').classList.contains('hint-below')")
+                self.assertGreater(hint.bounding_box()['y'], avatar.bounding_box()['y'])
+
+    def test_avatar_drag_previews_the_whole_card_and_cancel_cleans_up(self):
+        page, payload = self.open_ui(shared_groups(), width=520)
+        self.prepare_order_accounts(page, payload)
+        page.evaluate('''() => {
+            const original = DataTransfer.prototype.setDragImage;
+            DataTransfer.prototype.setDragImage = function(element, x, y) {
+                window.dragPreviewCheck = {
+                    wholeCard: element.classList.contains('acc'),
+                    name: element.querySelector('.acc-name')?.textContent,
+                    summary: element.querySelector('.quota-summary')?.textContent,
+                    width: element.getBoundingClientRect().width,
+                    duplicateIds: element.querySelectorAll('[id]').length,
+                    hidden: element.getAttribute('aria-hidden'), inert: element.inert, x, y
+                };
+                return original.call(this, element, x, y);
+            };
+        }''')
+        avatar = self.order_handle(page, '1')
+        avatar.scroll_into_view_if_needed()
+        source = avatar.bounding_box()
+        target = page.locator('[data-account-id="0"]').bounding_box()
+        width = page.locator('[data-account-id="1"]').bounding_box()['width']
+        page.mouse.move(source['x'] + 10, source['y'] + 10)
+        page.mouse.down()
+        page.mouse.move(source['x'] + 10, source['y'] + 24, steps=5)
+        page.mouse.move(target['x'] + 80, target['y'] + 5, steps=10)
+        # Chromium needs a second move at the destination to dispatch dragover.
+        page.mouse.move(target['x'] + 81, target['y'] + 6)
+        page.wait_for_function("ui.dragId === '1' && document.querySelector('.drop-before')")
+        preview = page.evaluate('window.dragPreviewCheck')
+        self.assertTrue(preview['wholeCard'])
+        self.assertEqual(preview['name'], 'Account 1')
+        self.assertIn('Gemini', preview['summary'])
+        self.assertEqual(preview['width'], width)
+        self.assertEqual(preview['duplicateIds'], 0)
+        self.assertEqual(preview['hidden'], 'true')
+        self.assertTrue(preview['inert'])
+        self.assertGreater(preview['x'], 0)
+        self.assertGreater(preview['y'], 0)
+        line_color = page.locator('.drop-before').evaluate("e => getComputedStyle(e, '::before').backgroundColor")
+        brand_color = page.evaluate("getComputedStyle(document.documentElement).getPropertyValue('--brand').trim()")
+        self.assertEqual(line_color, 'rgb(37, 99, 235)')
+        self.assertEqual(brand_color, '#2563eb')
+        page.keyboard.press('Escape')
+        page.mouse.up()
+        page.wait_for_function('!ui.dragId && !ui.dragPreview')
+        self.assertEqual(page.locator('.dragging,.drop-before,.drop-after,.order-preview').count(), 0)
+        self.assertEqual(self.order_requests, [])
+        self.assertEqual(self.card_order(page), ['2', '0', '1', '3', '4'])
 
     def test_account_marks_have_different_main_shapes_and_header_has_visible_gray(self):
         page, _ = self.open_ui(three_groups())
@@ -467,7 +818,7 @@ class QuotaUITests(unittest.TestCase):
         page.locator('.acc-name').click()
         self.assertTrue(menu.is_hidden())
         toggle.click()
-        with page.expect_response(lambda response: '/api/quota?' in response.url):
+        with page.expect_response(lambda response: '/api/quota' in response.url):
             menu.locator('[data-action="refresh"]').click()
         self.assertTrue(menu.is_hidden())
         page.on('dialog', lambda dialog: dialog.accept('Renamed' if dialog.type == 'prompt' else None))
@@ -523,8 +874,8 @@ class QuotaUITests(unittest.TestCase):
         self.assertEqual(card.locator('.acc-email').count(), 0)
         self.assertEqual(card.inner_text().count(email), 1)
 
-    def test_sync_time_has_room_and_full_detail_with_pointer_and_keyboard(self):
-        for width, theme, lang in [(320, "light", "zh"), (360, "dark", "en")]:
+    def test_full_sync_time_is_inline_and_does_not_block_avatar_drag(self):
+        for width, theme, lang in [(320, "light", "zh"), (360, "dark", "en"), (520, "light", "zh")]:
             with self.subTest(width=width, theme=theme, lang=lang):
                 page, payload = self.open_ui(shared_groups(), width=width, theme=theme, lang=lang,
                     quota_extra={"fetched_at": "2026-11-03T08:30:45Z"})
@@ -534,29 +885,34 @@ class QuotaUITests(unittest.TestCase):
                 address = page.locator(".acc-email")
                 address.wait_for()
                 self.assertEqual(address.get_attribute("title"), email)
-                self.assertTrue(address.evaluate("e => e.scrollWidth > e.clientWidth"))
+                if width <= 360:
+                    self.assertTrue(address.evaluate("e => e.scrollWidth > e.clientWidth"))
                 sync = page.locator(".acc-sync")
-                detail = sync.get_by_role("tooltip", include_hidden=True)
-                self.assertIn("11-03 16:30", sync.locator("time").inner_text())
+                self.assertIn("2026-11-03 16:30:45", sync.locator("time").inner_text())
+                self.assertIsNone(sync.get_attribute('tabindex'))
+                self.assertIsNone(sync.get_attribute('title'))
+                self.assertEqual(sync.get_by_role('tooltip', include_hidden=True).count(), 0)
                 self.assertTrue(sync.evaluate("""e => {
                     const time = e.querySelector('time').getBoundingClientRect();
                     const actions = e.parentElement.querySelector('.acc-refresh').getBoundingClientRect();
                     return time.right < actions.left;
                 }"""))
-                self.assertTrue(detail.is_hidden())
                 sync.hover()
-                self.assertTrue(detail.is_visible())
-                self.assertIn("2026-11-03 16:30:45", detail.inner_text())
-                detail.hover()
-                self.assertTrue(detail.is_visible())
-                page.keyboard.press("Escape")
-                self.assertTrue(detail.is_hidden())
-                page.locator(".acc-name").hover()
-                sync.focus()
-                self.assertTrue(sync.evaluate("e => document.activeElement === e"))
-                self.assertTrue(detail.is_visible())
-                page.keyboard.press("Escape")
-                self.assertTrue(detail.is_hidden())
+                self.assertEqual(page.locator('.acc-sync-detail').count(), 0)
+                self.assertLessEqual(sync.evaluate('e => e.scrollWidth - e.clientWidth'), 1)
+                self.prepare_order_accounts(page, payload)
+                card = page.locator('[data-account-id="0"]')
+                card.locator('.acc-sync').hover()
+                avatar = self.order_handle(page, '0')
+                self.assertTrue(avatar.evaluate('''e => {
+                    const r = e.getBoundingClientRect();
+                    return e.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+                }'''))
+                target = page.locator('[data-account-id="1"]')
+                avatar.drag_to(target, target_position={'x': 80, 'y': target.bounding_box()['height'] - 5})
+                page.wait_for_function("state.data.account_order?.join() === '1,0,2,3,4' && !ui.orderSaving")
+                self.assertEqual(self.card_order(page), ['2', '1', '0', '3', '4'])
+                self.assertEqual(page.locator('.dragging,.drop-before,.drop-after').count(), 0)
 
     def test_verification_opens_only_the_official_link_and_refresh_can_recover(self):
         url = "https://accounts.google.com/v3/signin/continue?fixture=1&continue=https%3A%2F%2Fdevelopers.google.com%2F"
@@ -573,7 +929,7 @@ class QuotaUITests(unittest.TestCase):
                 self.assertNotIn("gemini-cli", page.locator(".q-error").inner_text())
                 self.assertEqual(page.locator(".qbar").count(), 0)
                 self.assertFalse(page.locator(".q-error").evaluate("e => e.scrollWidth > e.clientWidth"))
-                payload["accounts"][0]["quota"] = {"error": "", "groups": shared_groups()}
+                payload["accounts"][0]["quota"] = {"error": "", "groups": shared_groups(), "fetched_at": "2099-01-01T00:00:00Z"}
                 page.locator(".acc-refresh").click()
                 page.locator(".q-error").wait_for(state="hidden")
                 self.assertEqual(page.locator(".q-error").count(), 0)

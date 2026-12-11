@@ -11,8 +11,9 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tiny_http::{Header, Method, Response, Server};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
@@ -22,22 +23,17 @@ use windows_sys::Win32::Security::Credentials::{CredFree, CredReadW, CredWriteW,
 mod local_network;
 use local_network::{bind_loopback, InstanceGuard, InstanceInfo};
 mod cloud_code_error;
-use cloud_code_error::CloudCodeError;
+mod official_quota;
 
 static INSTANCE_INFO: OnceLock<InstanceInfo> = OnceLock::new();
 static STARTUP_CHECK_DIR: OnceLock<PathBuf> = OnceLock::new();
+static CLI_LOGIN_LOCK: Mutex<()> = Mutex::new(());
+static QUOTA_REFRESH_LOCK: Mutex<()> = Mutex::new(());
 
 // ============================ 常量 ========================================
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-// Cloud Code selects quota groups by client capability. The legacy VS Code
-// identity omits Argon even for an entitled account; use the verified CLI format.
-const UA: &str = "antigravity/cli/1.4.7 (aidev_client; os_type=windows; arch=amd64; auth_method=consumer)";
-const API_HOSTS: [&str; 3] = [
-    "https://daily-cloudcode-pa.googleapis.com",
-    "https://daily-cloudcode-pa.sandbox.googleapis.com",
-    "https://cloudcode-pa.googleapis.com",
-];
+const UA: &str = concat!("AGY-Switch/", env!("CARGO_PKG_VERSION"));
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const USERINFO_URL: &str = "https://www.googleapis.com/oauth2/v2/userinfo";
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
@@ -143,6 +139,53 @@ fn store_file() -> PathBuf {
     home().join(".agy-switch").join("accounts.json")
 }
 
+fn quota_profiles_dir() -> PathBuf {
+    store_file().with_file_name("quota-profiles")
+}
+
+fn quota_profile_id(account: &Value) -> Option<uuid::Uuid> {
+    uuid::Uuid::parse_str(account["quota_profile"].as_str()?).ok()
+}
+
+fn quota_profile_path(profile: uuid::Uuid) -> PathBuf {
+    quota_profiles_dir().join(profile.simple().to_string())
+}
+
+fn remove_quota_profile(profile: uuid::Uuid) {
+    let Ok(root) = quota_profiles_dir().canonicalize() else { return };
+    let Ok(directory) = quota_profile_path(profile).canonicalize() else { return };
+    if directory.parent() == Some(root.as_path())
+        && directory.file_name().and_then(|name| name.to_str()) == Some(profile.simple().to_string().as_str())
+    {
+        let _ = std::fs::remove_dir_all(directory);
+    }
+}
+
+const PENDING_QUOTA_PROFILE: &str = ".pending-login";
+
+fn recover_pending_quota_profiles() {
+    let Ok(store) = checked_store() else { return };
+    let Ok(entries) = std::fs::read_dir(quota_profiles_dir()) else { return };
+    for entry in entries.filter_map(Result::ok) {
+        let Some(profile) = entry.file_name().to_str().and_then(|value| uuid::Uuid::parse_str(value).ok())
+        else { continue };
+        let pending = entry.path().join(PENDING_QUOTA_PROFILE);
+        if !pending.is_file() { continue; }
+        if store["accounts"].as_array().unwrap().iter().any(|a| quota_profile_id(a) == Some(profile)) {
+            let _ = std::fs::remove_file(pending);
+        } else {
+            remove_quota_profile(profile);
+        }
+    }
+}
+
+fn retire_quota_profile(profile: uuid::Uuid) {
+    std::thread::spawn(move || {
+        let _refresh = QUOTA_REFRESH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        remove_quota_profile(profile);
+    });
+}
+
 // 窗口主题/尺寸等偏好（~/.agy-switch/prefs.json）
 fn prefs_file() -> PathBuf {
     home().join(".agy-switch").join("prefs.json")
@@ -159,10 +202,18 @@ fn prefs_lock() -> &'static Mutex<()> {
 
 fn save_prefs_key_result(key: &str, v: Value) -> Result<(), String> {
     let _guard = prefs_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let mut p = load_prefs();
+    let mut p = read_prefs_for_update(&prefs_file())?;
     if !p.is_object() { p = json!({}); }
     p[key] = v;
     atomic_write_json(&prefs_file(), &p)
+}
+
+fn read_prefs_for_update(path: &Path) -> Result<Value, String> {
+    match std::fs::read(path) {
+        Ok(data) => serde_json::from_slice(&data).map_err(|e| format!("无法解析偏好文件: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(json!({})),
+        Err(e) => Err(format!("无法读取偏好文件: {e}")),
+    }
 }
 
 fn save_prefs_key(key: &str, v: Value) {
@@ -186,7 +237,7 @@ fn normalize_account_order(store: &Value, requested: &Value, preferred: &Value) 
 
 fn save_account_order_at(path: &Path, store: &Value, requested: &Value) -> Result<Vec<String>, String> {
     let _guard = prefs_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let mut p = read_json(path).unwrap_or_else(|| json!({}));
+    let mut p = read_prefs_for_update(path)?;
     if !p.is_object() { p = json!({}); }
     let order = normalize_account_order(store, requested, &p["account_order"]);
     p["account_order"] = json!(order);
@@ -198,9 +249,9 @@ fn save_account_order(store: &Value, requested: &Value) -> Result<Vec<String>, S
     save_account_order_at(&prefs_file(), store, requested)
 }
 
-fn store_lock() -> &'static Mutex<()> {
+fn lock_store() -> MutexGuard<'static, ()> {
     static L: OnceLock<Mutex<()>> = OnceLock::new();
-    L.get_or_init(|| Mutex::new(()))
+    L.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner())
 }
 
 static APP_HANDLE: OnceLock<tauri::AppHandle> = OnceLock::new();
@@ -290,10 +341,14 @@ fn show_main_window(app: &tauri::AppHandle) {
 
 /// 按账号 id 执行切换（REST 与托盘菜单共用）
 fn do_switch_by_id(id: &str) -> Result<Option<String>, String> {
-    let mut store = load_store();
-    let idx = find_idx(&store, id).ok_or("账号不存在")?;
-    let acc = store["accounts"][idx].clone();
-    let prev = switch_to(&mut store, &acc);
+    let prev = {
+        let _login = CLI_LOGIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = lock_store();
+        let mut store = checked_store()?;
+        let idx = find_idx(&store, id).ok_or("账号不存在")?;
+        let acc = store["accounts"][idx].clone();
+        switch_to(&mut store, &acc)
+    };
     refresh_tray();
     prev
 }
@@ -319,6 +374,10 @@ const CRED_TYPE_GENERIC: u32 = 1;
 const CRED_PERSIST_LOCAL_MACHINE: u32 = 2;
 
 fn keyring_read_blob() -> Option<String> {
+    keyring_read_entry().map(|(blob, _)| blob)
+}
+
+fn keyring_read_entry() -> Option<(String, u64)> {
     unsafe {
         let mut ptr: *mut CREDENTIALW = std::ptr::null_mut();
         let target: Vec<u16> = KEYRING_TARGET.encode_utf16().chain([0]).collect();
@@ -326,9 +385,11 @@ fn keyring_read_blob() -> Option<String> {
             return None;
         }
         let blob = ((*ptr).CredentialBlobSize, (*ptr).CredentialBlob);
+        let written = (*ptr).LastWritten;
+        let revision = (u64::from(written.dwHighDateTime) << 32) | u64::from(written.dwLowDateTime);
         let out = if blob.0 > 0 && !blob.1.is_null() {
             let bytes = std::slice::from_raw_parts(blob.1, blob.0 as usize);
-            String::from_utf8(bytes.to_vec()).ok()
+            String::from_utf8(bytes.to_vec()).ok().map(|text| (text, revision))
         } else {
             None
         };
@@ -509,14 +570,60 @@ fn atomic_write_json(p: &Path, v: &Value) -> Result<(), String> {
     std::fs::rename(&tmp, p).map_err(|e| e.to_string())
 }
 
-fn load_store() -> Value {
-    read_json(&store_file()).unwrap_or_else(|| {
-        json!({"version": 1, "current_id": null, "accounts": []})
-    })
+// Account archive failures must never be interpreted as an empty library.
+fn load_store_at(path: &Path, prefs: &Path) -> Result<Value, String> {
+    let data = match std::fs::read(path) {
+        Ok(data) => data,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Recognize common backup names, including timestamped snapshots.
+            let dir = path.parent().ok_or("账号库路径无父目录")?;
+            match std::fs::read_dir(dir) {
+                Ok(entries) => for entry in entries {
+                    let entry = entry.map_err(|e| format!("无法检查账号库备份: {e}"))?;
+                    let name = entry.file_name().to_string_lossy().to_lowercase();
+                    if name.starts_with("accounts.") || name.starts_with(".accounts.json.tmp-") {
+                        return Err("账号库缺失，但存在备份；已停止写入，请先恢复账号库".into());
+                    }
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+                Err(e) => return Err(format!("无法检查账号库备份: {e}")),
+            }
+            let p = read_prefs_for_update(prefs)?;
+            if !p.is_object() || p.get("account_order").is_some_and(|v| !v.is_array()) {
+                return Err("账号排序格式异常，无法确认账号库是否为新建".into());
+            }
+            if p["account_order"].as_array().is_some_and(|a| !a.is_empty()) {
+                return Err("账号库缺失，但偏好记录了历史账号；已停止写入，请先恢复账号库".into());
+            }
+            return Ok(json!({"version": 1, "current_id": null, "accounts": []}));
+        },
+        Err(e) => return Err(format!("无法读取账号库，已停止写入: {e}")),
+    };
+    let store: Value = serde_json::from_slice(&data).map_err(|e| format!("账号库 JSON 无效，已停止写入: {e}"))?;
+    let valid = store.is_object()
+        && store.get("accounts").and_then(Value::as_array).is_some_and(|accounts|
+            accounts.iter().all(|a| a.is_object() && a.get("id").and_then(Value::as_str).is_some_and(|id| !id.is_empty()) && a.get("creds").is_some_and(Value::is_object)))
+        && store.get("current_id").is_some_and(|v| v.is_null() || v.is_string());
+    if !valid { return Err("账号库结构无效，已停止写入，请先恢复账号库".into()); }
+    Ok(store)
 }
 
-fn save_store(store: &Value) {
-    let _ = atomic_write_json(&store_file(), store);
+fn checked_store() -> Result<Value, String> { load_store_at(&store_file(), &prefs_file()) }
+
+fn load_store() -> Value {
+    // Read-only callers such as the tray may show no entries on error. API and
+    // every mutation check the error explicitly before using this fallback.
+    checked_store().unwrap_or_else(|_| json!({"version": 1, "current_id": null, "accounts": []}))
+}
+
+fn save_store_at(path: &Path, prefs: &Path, store: &Value) -> Result<(), String> {
+    let previous = load_store_at(path, prefs)?;
+    // Keep a last-known-good copy before replacing an existing archive.
+    if path.exists() { atomic_write_json(&path.with_extension("json.bak"), &previous)?; }
+    atomic_write_json(path, store)
+}
+fn save_store(store: &Value) -> Result<(), String> {
+    save_store_at(&store_file(), &prefs_file(), store)
 }
 
 fn find_idx(store: &Value, id: &str) -> Option<usize> {
@@ -560,18 +667,6 @@ fn now_ms() -> i64 {
 
 fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Secs, false)
-}
-
-fn truncate(s: &str, n: usize) -> String {
-    if s.len() <= n {
-        s.to_string()
-    } else {
-        let mut end = n;
-        while !s.is_char_boundary(end) {
-            end -= 1;
-        }
-        format!("{}…", &s[..end])
-    }
 }
 
 /// 按 email 去重地把一份凭据收入账号库，返回账号
@@ -634,86 +729,6 @@ fn upsert_account(store: &mut Value, creds: Value, label: Option<&str>) -> Value
 
 // ============================ Google OAuth ================================
 
-fn refresh_access_token(creds: &mut Value) -> Result<(), String> {
-    let clients = oauth_clients()?;
-    let rt = creds
-        .get("refresh_token")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .ok_or("没有 refresh_token，无法刷新（请重新登录该账号）")?
-        .to_string();
-    // refresh_token 只能由签发它的 client 续期：优先用上次成功的 client
-    let pref = creds.get("_client_key").and_then(|v| v.as_str());
-    let mut order: Vec<&OAuthClient> = clients.iter().collect();
-    order.sort_by_key(|c| Some(c.key) != pref);
-    let mut last = String::new();
-    for client in order {
-        let (key, cid, csec) = (client.key, client.client_id.as_str(), client.client_secret.as_str());
-        let resp = http_client()
-            .post(TOKEN_URL)
-            .header("User-Agent", UA)
-            .form(&[
-                ("client_id", cid),
-                ("client_secret", csec),
-                ("refresh_token", rt.as_str()),
-                ("grant_type", "refresh_token"),
-            ])
-            .send();
-        match resp {
-            Ok(r) if r.status().is_success() => {
-                let tok: Value = r.json().map_err(|e| e.to_string())?;
-                creds["access_token"] = tok["access_token"].clone();
-                let exp = tok.get("expires_in").and_then(|v| v.as_i64()).unwrap_or(3600);
-                creds["expiry_date"] = json!(now_ms() + exp * 1000);
-                if let Some(nrt) = tok.get("refresh_token").and_then(|v| v.as_str()) {
-                    if !nrt.is_empty() {
-                        creds["refresh_token"] = json!(nrt);
-                    }
-                }
-                creds["_client_key"] = json!(key);
-                return Ok(());
-            }
-            Ok(r) => {
-                let body = r.text().unwrap_or_default();
-                if body.contains("unauthorized_client") || body.contains("invalid_client") {
-                    last = body;
-                    continue;
-                }
-                return Err(format!("refresh_token 被拒绝: {}", truncate(&body, 200)));
-            }
-            Err(e) => last = e.to_string(),
-        }
-    }
-    Err(format!("所有已知 OAuth client 均无法刷新该凭据: {}", truncate(&last, 120)))
-}
-
-/// 返回可用的 access_token，必要时刷新并落盘
-fn ensure_token(acc: &mut Value) -> Result<String, String> {
-    let expiry = acc["creds"].get("expiry_date").and_then(|v| v.as_i64()).unwrap_or(0);
-    if now_ms() <= expiry - 900_000 {
-        return Ok(acc["creds"]["access_token"].as_str().unwrap_or_default().to_string());
-    }
-    refresh_access_token(&mut acc["creds"])?;
-    {
-        let email = acc.get("email").and_then(|e| e.as_str()).map(String::from);
-        let _g = store_lock().lock();
-        // 该账号正被 IDE 使用（keyring 正源）：同步 keyring，IDE 无缝拾取
-        if email.as_deref() == ide_email().as_deref() {
-            let _ = keyring_write_blob(&blob_from_creds(&acc["creds"], true));
-        }
-        // CLI 文件层同步
-        if email.as_deref() == live_email().as_deref() {
-            let _ = atomic_write_json(&live_creds(), &clean_creds(&acc["creds"]));
-        }
-        let mut store = load_store();
-        if let Some(i) = find_idx(&store, acc["id"].as_str().unwrap_or("")) {
-            store["accounts"][i]["creds"] = acc["creds"].clone();
-            save_store(&store);
-        }
-    }
-    Ok(acc["creds"]["access_token"].as_str().unwrap_or_default().to_string())
-}
-
 fn fetch_email(token: &str) -> Option<String> {
     http_client()
         .get(USERINFO_URL)
@@ -726,161 +741,6 @@ fn fetch_email(token: &str) -> Option<String> {
         .get("email")
         .and_then(|e| e.as_str())
         .map(String::from)
-}
-
-fn api_post(token: &str, method_name: &str, body: &Value) -> Result<Value, CloudCodeError> {
-    api_post_at_hosts(token, method_name, body, &API_HOSTS)
-}
-
-fn api_post_at_hosts(token: &str, method_name: &str, body: &Value, hosts: &[&str]) -> Result<Value, CloudCodeError> {
-    let mut last = CloudCodeError::from("未配置额度接口端点");
-    for host in hosts {
-        let url = format!("{host}/v1internal:{method_name}");
-        match http_client().post(&url).bearer_auth(token).header("User-Agent", UA).json(body).send() {
-            Ok(resp) => {
-                let st = resp.status();
-                match resp.text() {
-                    Ok(t) => {
-                        if st.is_success() {
-                            return serde_json::from_str(&t).map_err(|e| e.to_string().into());
-                        }
-                        if st.as_u16() == 401 || st.as_u16() == 403 {
-                            return Err(CloudCodeError::from_http(method_name, st.as_u16(), &t));
-                        }
-                        last = CloudCodeError::from_http(method_name, st.as_u16(), &t);
-                    }
-                    Err(e) => last = e.to_string().into(),
-                }
-            }
-            Err(e) => last = e.to_string().into(),
-        }
-    }
-    Err(last)
-}
-
-// ============================ 额度监控 =====================================
-
-/// Preserve the server's actual model groups and windows, including weekly-only
-/// Argon. Never infer a missing window from the subscription or model name.
-fn parse_quota_groups(summary: &Value) -> Vec<Value> {
-    let mut groups: Vec<Value> = vec![];
-    for g in summary.get("groups").and_then(|g| g.as_array()).cloned().unwrap_or_default() {
-        let name = g
-            .get("displayName")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let mut buckets: Vec<Value> = vec![];
-        for b in g.get("buckets").and_then(|b| b.as_array()).cloned().unwrap_or_default() {
-            let Some(frac) = b.get("remainingFraction").and_then(|v| v.as_f64()) else {
-                continue;
-            };
-            if !frac.is_finite() || !(0.0..=1.0).contains(&frac) {
-                continue;
-            }
-            let window = b.get("window").and_then(|v| v.as_str()).unwrap_or("");
-            let bucket_id = b.get("bucketId").and_then(|v| v.as_str()).unwrap_or("");
-            let raw = format!(
-                "{} {}",
-                window,
-                bucket_id
-            )
-            .to_lowercase();
-            let win = if raw.contains("5h") || raw.contains("5_hour") || raw.contains("5-hour")
-                || raw.contains("5 hour") || raw.contains("five_hour")
-            {
-                "5h"
-            } else if raw.contains("week") {
-                "week"
-            } else if !window.is_empty() {
-                window
-            } else {
-                bucket_id
-            };
-            // Round to one decimal, but reserve 100% for an actually full bucket.
-            let pct = if frac == 1.0 { 100.0 } else { ((frac * 1000.0).round() / 10.0).min(99.9) };
-            buckets.push(json!({
-                "window": win,
-                "pct": pct,
-                "reset": b.get("resetTime").and_then(|v| v.as_str()).unwrap_or(""),
-            }));
-        }
-        buckets.sort_by_key(|b| b["window"].as_str() != Some("week"));
-        if !name.is_empty() && !buckets.is_empty() {
-            groups.push(json!({"name": name, "buckets": buckets}));
-        }
-    }
-    groups
-}
-
-fn refresh_quota(acc: &mut Value) {
-    let mut resolved_tier = acc.get("plan_type").cloned().unwrap_or(json!(""));
-    let result = (|| -> Result<Value, CloudCodeError> {
-        let token = ensure_token(acc)?;
-        let email_missing = acc
-            .get("email")
-            .and_then(|e| e.as_str())
-            .map(|s| s.is_empty())
-            .unwrap_or(true);
-        if email_missing {
-            if let Some(em) = fetch_email(&token) {
-                acc["email"] = json!(em);
-            }
-        }
-
-        // 项目 / 套餐（付费档位优先展示，如 Google AI Pro）
-        let (mut project, mut tier) = (String::new(), String::new());
-        let info = match api_post(&token, "loadCodeAssist", &json!({"metadata": {"ideType": "ANTIGRAVITY"}})) {
-            Err(error) if matches!(error.status, Some(401 | 403)) => return Err(error),
-            result => result,
-        };
-        if let Ok(info) = info {
-            project = info
-                .get("cloudaicompanionProject")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let tier_name = |t: Option<&Value>| -> String {
-                t.and_then(|t| {
-                    t.get("name")
-                        .and_then(|v| v.as_str())
-                        .or_else(|| t.get("id").and_then(|v| v.as_str()))
-                })
-                .unwrap_or("")
-                .to_string()
-            };
-            let paid = tier_name(info.get("paidTier"));
-            tier = if paid.is_empty() {
-                tier_name(info.get("currentTier"))
-            } else {
-                paid
-            };
-            if !tier.is_empty() { resolved_tier = json!(tier); }
-        }
-
-        let body = if project.is_empty() { json!({}) } else { json!({"project": project}) };
-        let summary = api_post(&token, "retrieveUserQuotaSummary", &body)?;
-        let groups = parse_quota_groups(&summary);
-        if groups.is_empty() {
-            return Err("额度接口未返回分组数据".into());
-        }
-        let tier_final = if tier.is_empty() {
-            acc.get("plan_type").cloned().unwrap_or(json!(""))
-        } else {
-            json!(tier)
-        };
-        Ok(json!({
-            "fetched_at": now_iso(),
-            "tier": tier_final,
-            "groups": groups,
-            "error": "",
-        }))
-    })();
-
-    acc["quota"] = match result {
-        Ok(q) => q,
-        Err(e) => e.quota_failure(&resolved_tier, &now_iso()),
-    };
 }
 
 // ============================ 切换 ========================================
@@ -919,7 +779,7 @@ fn switch_to(store: &mut Value, acc: &Value) -> Result<Option<String>, String> {
         atomic_write_json(&live_accounts(), &ga)?;
     }
     store["current_id"] = acc["id"].clone();
-    save_store(store);
+    save_store(store)?;
     Ok(prev)
 }
 
@@ -1036,6 +896,7 @@ fn account_view(acc: &Value, current_id: &str) -> Value {
         "notch": acc.get("notch").cloned().unwrap_or(json!("#e8a33d")),
         "added_at": acc.get("added_at").cloned().unwrap_or(Value::Null),
         "current": acc.get("id").and_then(|v| v.as_str()) == Some(current_id),
+        "quota_authorized": quota_profile_id(acc).is_some(),
         "quota": {
             "fetched_at": q.get("fetched_at").cloned().unwrap_or(Value::Null),
             "tier": tier,
@@ -1056,32 +917,18 @@ fn state_view() -> Value {
         return json!({
             "live_email": null, "ide_email": null, "creds_email": null,
             "ide_running": false, "ide_path": "", "creds_path": "",
-            "current_id": null, "accounts": [], "account_order": [],
+            "current_id": null, "accounts": [], "account_order": [], "quota_profiles_supported": true,
         });
     }
-    let store = load_store();
-    let ide_em = ide_email();
-    let file_em = live_email();
-    let cur_email = ide_em.clone().or_else(|| file_em.clone());
-    let mut current_id = store
-        .get("current_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    match find_idx(&store, &current_id) {
-        Some(i) => {
-            let em = store["accounts"][i]
-                .get("email")
-                .and_then(|e| e.as_str())
-                .unwrap_or("");
-            if let Some(le) = &cur_email {
-                if em != le {
-                    current_id.clear();
-                }
-            }
-        }
-        None => current_id.clear(),
-    }
+    let store = match checked_store() {
+        Ok(store) => store,
+        Err(error) => return json!({"error": error}),
+    };
+    let logins = [ide_current_creds(), read_live_creds()];
+    let ide_em = logins[0].as_ref().and_then(login_email);
+    let file_em = logins[1].as_ref().and_then(login_email);
+    let cur_email = ide_em.or(file_em);
+    let current_id = current_account_id(&store, &logins);
     json!({
         "live_email": cur_email,
         "ide_email": ide_em,
@@ -1089,11 +936,12 @@ fn state_view() -> Value {
         "ide_running": ide_running(),
         "ide_path": find_ide_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
         "creds_path": live_creds().to_string_lossy(),
-        "current_id": if current_id.is_empty() { Value::Null } else { json!(current_id) },
+        "current_id": current_id,
+        "quota_profiles_supported": true,
         "account_order": normalize_account_order(&store, &Value::Null, &load_prefs()["account_order"]),
         "accounts": store["accounts"]
             .as_array()
-            .map(|a| a.iter().map(|acc| account_view(acc, &current_id)).collect::<Vec<_>>())
+            .map(|a| a.iter().map(|acc| account_view(acc, current_id.unwrap_or(""))).collect::<Vec<_>>())
             .unwrap_or_default(),
     })
 }
@@ -1248,6 +1096,7 @@ fn handle_oauth_conn(mut stream: TcpStream, state: &str, redirect_uri: &str) -> 
 }
 
 fn exchange_and_store(code: &str, redirect_uri: &str) -> Result<String, String> {
+    checked_store()?;
     let client = login_client()?;
     let tok: Value = http_client()
         .post(TOKEN_URL)
@@ -1287,58 +1136,99 @@ fn exchange_and_store(code: &str, redirect_uri: &str) -> Result<String, String> 
             creds["id_token"] = idt.clone();
         }
     }
-    let _g = store_lock().lock();
-    let mut store = load_store();
-    let acc = upsert_account(
-        &mut store,
-        creds,
-        if email.is_empty() { None } else { Some(email.as_str()) },
-    );
-    let id = acc["id"].as_str().unwrap_or("").to_string();
-    if let Some(i) = find_idx(&store, &id) {
-        refresh_quota(&mut store["accounts"][i]);
-    }
-    save_store(&store);
+    let _guard = lock_store();
+    let mut store = checked_store()?;
+    upsert_account(&mut store, creds, if email.is_empty() { None } else { Some(email.as_str()) });
+    save_store(&store)?;
     Ok(if email.is_empty() { "账号已添加".into() } else { email })
 }
 
-// ============================ 额度自动刷新 =================================
-
-static AUTO_QUOTA_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// 刷新"当前使用中"账号的额度并写回账号库（后台线程用）
-fn refresh_current_quota() -> Result<(), String> {
-    let store = load_store();
-    let Some(id) = store.get("current_id").and_then(|v| v.as_str()).map(String::from) else {
-        return Ok(());
-    };
-    let Some(idx) = find_idx(&store, &id) else { return Ok(()) };
-    let mut acc = store["accounts"][idx].clone();
-    refresh_quota(&mut acc);
-    // 网络调用期间不持锁，回写前重读避免覆盖其他请求的变更
-    let mut store = load_store();
-    if let Some(i) = find_idx(&store, &id) {
-        store["accounts"][i]["quota"] = acc["quota"].clone();
-        save_store(&store);
-    }
-    Ok(())
+fn login_email(login: &Value) -> Option<&str> {
+    login["email"].as_str().map(str::trim).filter(|email| !email.is_empty())
 }
 
-fn auto_quota_thread() {
+fn matching_login(account: &Value, login: &Value) -> bool {
+    login_email(account)
+        .is_some_and(|email| login_email(login).is_some_and(|v| v.eq_ignore_ascii_case(email)))
+        || same_refresh_token(account, login)
+}
+
+fn same_refresh_token(account: &Value, login: &Value) -> bool {
+    account["creds"]["refresh_token"].as_str().filter(|token| !token.is_empty())
+        .is_some_and(|token| login["refresh_token"].as_str() == Some(token))
+}
+
+fn current_account_id<'a>(store: &'a Value, logins: &[Option<Value>]) -> Option<&'a str> {
+    let accounts = store["accounts"].as_array()?;
+    for login in logins.iter().flatten() {
+        if let Some(id) = accounts.iter().filter(|account| matching_login(account, login))
+            .find_map(|account| account["id"].as_str().filter(|id| !id.is_empty()))
+        {
+            return Some(id);
+        }
+        if login_email(login).is_some() {
+            // 已知当前登录的身份，但该账号还未保存到账号库。
+            return None;
+        }
+    }
+    let id = store["current_id"].as_str()?;
+    find_idx(store, id).map(|_| id)
+}
+
+// ============================ 官方 CLI 额度自动刷新 ========================
+
+const CLI_QUOTA_REFRESH_MIN: &str = "cli_quota_refresh_min";
+const INACTIVE_QUOTA_REFRESH_HOURS: &str = "quota_inactive_refresh_hours";
+const INACTIVE_QUOTA_LAST_ATTEMPT: &str = "quota_inactive_last_attempt_ms";
+
+fn cli_quota_refresh_minutes(prefs: &Value) -> u64 {
+    prefs[CLI_QUOTA_REFRESH_MIN].as_u64()
+        .or_else(|| prefs["quota_refresh_min"].as_u64())
+        .filter(|minutes| *minutes <= 60)
+        .unwrap_or(5)
+}
+
+fn inactive_quota_refresh_hours(prefs: &Value) -> u64 {
+    prefs[INACTIVE_QUOTA_REFRESH_HOURS].as_u64()
+        .filter(|hours| [0, 6, 12, 24].contains(hours)).unwrap_or(0)
+}
+
+fn inactive_quota_due(prefs: &Value, now: i64) -> bool {
+    let hours = inactive_quota_refresh_hours(prefs);
+    hours > 0 && prefs[INACTIVE_QUOTA_LAST_ATTEMPT].as_i64().is_none_or(|previous|
+        now.saturating_sub(previous) >= (hours * 3_600_000) as i64)
+}
+
+fn auto_cli_quota_thread() {
+    let mut last_active: Option<Instant> = None;
     loop {
-        let mins = load_prefs()
-            .get("quota_refresh_min")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(5);
-        if mins <= 0 {
-            std::thread::sleep(Duration::from_secs(60)); // 关闭状态：每分钟看一眼设置有没有变
-            continue;
+        let prefs = load_prefs();
+        let minutes = cli_quota_refresh_minutes(&prefs);
+        let active_due = minutes > 0 && last_active.is_none_or(|last|
+            last.elapsed() >= Duration::from_secs(minutes * 60));
+        let inactive_due = inactive_quota_due(&prefs, now_ms());
+        if active_due || inactive_due {
+            if let Ok(_refresh) = QUOTA_REFRESH_LOCK.try_lock() {
+                if let Ok((active, candidates, _)) = quota_refresh_targets() {
+                    if active_due {
+                        last_active = Some(Instant::now());
+                        if let Some(id) = active.as_deref() {
+                            let _ = refresh_account_quota(id);
+                        }
+                    }
+                    let mut inactive = candidates.iter().filter(|id| Some(id.as_str()) != active.as_deref()).peekable();
+                    if inactive_due && inactive.peek().is_some()
+                        && save_prefs_key_result(INACTIVE_QUOTA_LAST_ATTEMPT, json!(now_ms())).is_ok()
+                    {
+                        for id in inactive {
+                            let _ = refresh_account_quota(id);
+                        }
+                    }
+                }
+            }
         }
-        if !AUTO_QUOTA_BUSY.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            let _ = refresh_current_quota();
-            AUTO_QUOTA_BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
-        }
-        std::thread::sleep(Duration::from_secs((mins * 60) as u64));
+        if minutes == 0 { last_active = None; }
+        std::thread::sleep(Duration::from_secs(20));
     }
 }
 
@@ -1354,9 +1244,268 @@ fn err_resp(code: u16, msg: &str) -> (u16, String) {
     json_resp(code, &json!({"error": msg}))
 }
 
-fn route(method: &Method, path: &str, url: &str, body: &Value) -> (u16, String) {
-    // 注意：这里不能持 store_lock 全程——ensure_token 内部也会拿锁（刷新落盘），
-    // 持锁重入会死锁。各分支自己保证 load→save 的窗口尽量短。
+fn quota_busy_response() -> (u16, String) {
+    json_resp(409, &json!({"error": "正在查询额度，请稍后重试", "code": "quota_busy"}))
+}
+
+fn archived_account_response(store: &Value, id: &str) -> (u16, String) {
+    let Some(i) = find_idx(store, id) else { return err_resp(404, "账号不存在") };
+    let current_id = store["current_id"].as_str().unwrap_or("");
+    json_resp(200, &account_view(&store["accounts"][i], current_id))
+}
+
+fn matching_quota_account(store: &Value, login: &Value) -> Option<usize> {
+    let accounts = store["accounts"].as_array()?;
+    let mut matches = accounts.iter().enumerate().filter(|(_, account)| matching_login(account, login));
+    let (index, account) = matches.next()?;
+    let id = account["id"].as_str().filter(|id| !id.is_empty())?;
+    let conflicting_email = login_email(account).zip(login_email(login))
+        .is_some_and(|(saved, active)| !saved.eq_ignore_ascii_case(active));
+    let duplicate_id = accounts.iter().enumerate().any(|(i, row)| i != index && row["id"].as_str() == Some(id));
+    (matches.next().is_none() && !conflicting_email && !duplicate_id).then_some(index)
+}
+
+fn shared_login_account(store: &Value) -> Option<(usize, u64)> {
+    // Desktop and official CLI share the native sign-in. Resolve the card
+    // locally without a legacy-file fallback or a token-based API request.
+    let (blob, revision) = keyring_read_entry()?;
+    let login = ide_creds_from_blob(&blob)?;
+    Some((matching_quota_account(store, &login)?, revision))
+}
+
+type QuotaResult<T> = Result<T, (u16, String)>;
+
+fn account_profile_matches(account: &Value, profile: uuid::Uuid) -> bool {
+    login_email(account).zip(official_quota::profile_email(&quota_profile_path(profile)).as_deref())
+        .is_some_and(|(account_email, profile_email)| account_email.eq_ignore_ascii_case(profile_email))
+}
+
+fn quota_refresh_targets() -> QuotaResult<(Option<String>, Vec<String>, usize)> {
+    if STARTUP_CHECK_DIR.get().is_some() {
+        return Err((409, "启动检查期间不查询额度".into()));
+    }
+    let _guard = lock_store();
+    let store = checked_store().map_err(|error| (500, error))?;
+    let active_idx = shared_login_account(&store).map(|(idx, _)| idx);
+    let accounts = store["accounts"].as_array().unwrap();
+    let active = active_idx.and_then(|idx| accounts[idx]["id"].as_str().map(str::to_owned));
+    let candidates: Vec<String> = accounts.iter().enumerate()
+        .filter(|(idx, account)| Some(*idx) == active_idx || quota_profile_id(account).is_some())
+        .filter_map(|(_, account)| account["id"].as_str()).map(str::to_owned).collect();
+    let skipped = accounts.len().saturating_sub(candidates.len());
+    Ok((active, candidates, skipped))
+}
+
+fn refresh_account_quota(id: &str) -> QuotaResult<Value> {
+    if STARTUP_CHECK_DIR.get().is_some() {
+        return Err((409, "启动检查期间不查询额度".into()));
+    }
+    let profile = {
+        let _guard = lock_store();
+        let store = checked_store().map_err(|error| (500, error))?;
+        let idx = find_idx(&store, id).ok_or((404, "账号不存在".into()))?;
+        quota_profile_id(&store["accounts"][idx])
+    };
+    if let Some(profile) = profile {
+        return refresh_profile_quota(id, profile);
+    }
+    refresh_shared_quota(id)
+}
+
+fn refresh_profile_quota(id: &str, profile: uuid::Uuid) -> QuotaResult<Value> {
+    let verify_account = |store: &Value| -> QuotaResult<usize> {
+        let mut accounts = store["accounts"].as_array().unwrap().iter().enumerate()
+            .filter(|(_, account)| quota_profile_id(account) == Some(profile));
+        let (idx, account) = accounts.next().ok_or((409, "账号授权已改变，请重试".into()))?;
+        if accounts.next().is_some() || account["id"].as_str() != Some(id)
+            || !account_profile_matches(account, profile)
+        {
+            return Err((409, "独立登录与此账号不匹配，请从账号菜单重新授权额度查询".into()));
+        }
+        Ok(idx)
+    };
+    {
+        let _guard = lock_store();
+        let store = checked_store().map_err(|error| (500, error))?;
+        verify_account(&store)?;
+    }
+    let groups = official_quota::query_profile(&quota_profile_path(profile)).map_err(|error| (502, error))?;
+    let _guard = lock_store();
+    let mut store = checked_store().map_err(|error| (500, error))?;
+    let idx = verify_account(&store)?;
+    save_account_quota(&mut store, idx, groups)
+}
+
+fn refresh_shared_quota(id: &str) -> QuotaResult<Value> {
+    if std::env::var("AGY_ADC_AUTH").is_ok_and(|value| value.eq_ignore_ascii_case("true")) {
+        return Err((409, "官方 CLI 使用 Google Cloud 登录配置，无法匹配账号库中的登录".into()));
+    }
+    let Ok(_login) = CLI_LOGIN_LOCK.try_lock() else {
+        return Err((409, "正在刷新额度或切换账号，请稍后重试".into()));
+    };
+    let login_revision = {
+        let _guard = lock_store();
+        let store = checked_store().map_err(|error| (500, error))?;
+        if find_idx(&store, id).is_none() {
+            return Err((404, "账号不存在".into()));
+        }
+        let (idx, revision) = shared_login_account(&store)
+            .ok_or((409, "请从账号更多菜单授权额度查询".into()))?;
+        if store["accounts"][idx]["id"].as_str() != Some(id) {
+            return Err((409, "请从账号更多菜单授权额度查询".into()));
+        }
+        revision
+    };
+    let groups = official_quota::query(&home()).map_err(|error| (502, error))?;
+
+    let _guard = lock_store();
+    let mut store = checked_store().map_err(|error| (500, error))?;
+    let (idx, _) = shared_login_account(&store)
+        .filter(|(idx, revision)| *revision == login_revision
+            && store["accounts"][*idx]["id"].as_str() == Some(id))
+        .ok_or((409, "查询期间登录信息已更新，请重试".into()))?;
+    save_account_quota(&mut store, idx, groups)
+}
+
+fn save_account_quota(store: &mut Value, idx: usize, groups: Vec<Value>) -> QuotaResult<Value> {
+    let account = &mut store["accounts"][idx];
+    account["quota"] = json!({
+        "tier": account["quota"]["tier"],
+        "fetched_at": now_iso(),
+        "groups": groups,
+        "source": "official_cli",
+    });
+    save_store(store).map_err(|error| (500, error))?;
+    let current = store["current_id"].as_str().unwrap_or("");
+    Ok(account_view(&store["accounts"][idx], current))
+}
+
+fn quota_finished_after(quota: &Value, last_seen: &Value) -> bool {
+    if quota["source"] != "official_cli" || quota["error"].as_str().is_some_and(|error| !error.is_empty()) {
+        return false;
+    }
+    let Some(fetched) = quota["fetched_at"].as_str()
+        .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok()) else { return false };
+    if last_seen.is_null() { return true; }
+    last_seen.as_str().and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+        .is_some_and(|previous| fetched > previous)
+}
+
+fn cached_quota_after(id: &str, last_seen: &Value) -> QuotaResult<Option<Value>> {
+    let _guard = lock_store();
+    let store = checked_store().map_err(|error| (500, error))?;
+    let idx = find_idx(&store, id).ok_or((404, "账号不存在".into()))?;
+    let account = &store["accounts"][idx];
+    let current = store["current_id"].as_str().unwrap_or("");
+    Ok(quota_finished_after(&account["quota"], last_seen).then(|| account_view(account, current)))
+}
+
+enum QuotaAuthorization {
+    Pending(Arc<AtomicBool>),
+    Authorized,
+    Failed(String),
+}
+
+fn quota_authorizations() -> &'static Mutex<HashMap<String, QuotaAuthorization>> {
+    static AUTHORIZATIONS: OnceLock<Mutex<HashMap<String, QuotaAuthorization>>> = OnceLock::new();
+    AUTHORIZATIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn bind_quota_profile(id: &str, profile: uuid::Uuid, groups: Vec<Value>) -> Result<Option<uuid::Uuid>, String> {
+    let _guard = lock_store();
+    let mut store = checked_store()?;
+    let idx = find_idx(&store, id).ok_or("授权对应的账号存档已经删除")?;
+    let account = &mut store["accounts"][idx];
+    if !account_profile_matches(account, profile) {
+        return Err("授权登录与此存档邮箱不一致或无法确认，请重新授权并选择对应账号".into());
+    }
+    let previous = quota_profile_id(account);
+    account["quota_profile"] = json!(profile.simple().to_string());
+    save_account_quota(&mut store, idx, groups).map_err(|(_, error)| error)?;
+    let _ = std::fs::remove_file(quota_profile_path(profile).join(PENDING_QUOTA_PROFILE));
+    // An old profile is removable only once no archive references it.
+    Ok(previous.filter(|old| !store["accounts"].as_array().unwrap().iter()
+        .any(|account| quota_profile_id(account) == Some(*old))))
+}
+
+fn authorize_quota_account(id: &str) -> QuotaResult<Value> {
+    if STARTUP_CHECK_DIR.get().is_some() {
+        return Err((409, "启动检查期间不打开授权窗口".into()));
+    }
+    let store = checked_store().map_err(|error| (500, error))?;
+    let idx = find_idx(&store, id).ok_or((404, "账号不存在".into()))?;
+    let account_email = login_email(&store["accounts"][idx]).map(str::to_owned)
+        .ok_or((409, "账号存档缺少邮箱，暂时无法核对授权身份".into()))?;
+
+    let mut authorizations = quota_authorizations().lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(authorizations.get(id), Some(QuotaAuthorization::Pending(_))) {
+        return Ok(json!({"status": "pending"}));
+    }
+    if authorizations.values().any(|status| matches!(status, QuotaAuthorization::Pending(_))) {
+        return Err((409, "请先完成正在进行的账号授权".into()));
+    }
+    let profile = uuid::Uuid::new_v4();
+    let profile_path = quota_profile_path(profile);
+    std::fs::create_dir_all(quota_profiles_dir()).and_then(|()| std::fs::create_dir(&profile_path))
+        .map_err(|_| (500, "无法为账号创建独立登录目录".into()))?;
+    if std::fs::write(profile_path.join(PENDING_QUOTA_PROFILE), []).is_err() {
+        remove_quota_profile(profile);
+        return Err((500, "无法初始化独立登录目录".into()));
+    }
+    let cancelled = Arc::new(AtomicBool::new(false));
+    authorizations.insert(id.to_owned(), QuotaAuthorization::Pending(cancelled.clone()));
+    let account_id = id.to_owned();
+    if std::thread::Builder::new().name("quota-authorization".into()).spawn(move || {
+        let status = match official_quota::authorize_profile(&profile_path, &cancelled).and_then(|()| {
+            let _refresh = QUOTA_REFRESH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            if cancelled.load(Ordering::Relaxed) {
+                return Err("账号授权已取消".into());
+            }
+            if !official_quota::profile_email(&profile_path)
+                .is_some_and(|email| email.eq_ignore_ascii_case(&account_email))
+            {
+                return Err("授权登录与此存档邮箱不一致或无法确认，请重新授权并选择对应账号".into());
+            }
+            let groups = official_quota::query_profile(&profile_path)?;
+            bind_quota_profile(&account_id, profile, groups)
+        })
+        {
+            Ok(previous) => {
+                if let Some(old) = previous {
+                    retire_quota_profile(old);
+                }
+                QuotaAuthorization::Authorized
+            }
+            Err(error) => {
+                remove_quota_profile(profile);
+                QuotaAuthorization::Failed(error)
+            }
+        };
+        quota_authorizations().lock().unwrap_or_else(|e| e.into_inner()).insert(account_id, status);
+    }).is_err() {
+        authorizations.remove(id);
+        remove_quota_profile(profile);
+        return Err((500, "无法启动账号授权，请重试".into()));
+    }
+    Ok(json!({"status": "pending"}))
+}
+
+fn quota_authorization_status(id: &str) -> QuotaResult<Value> {
+    let authorizations = quota_authorizations().lock().unwrap_or_else(|e| e.into_inner());
+    match authorizations.get(id) {
+        Some(QuotaAuthorization::Pending(_)) => Ok(json!({"status": "pending"})),
+        Some(QuotaAuthorization::Failed(error)) => Err((409, error.clone())),
+        Some(QuotaAuthorization::Authorized) => {
+            let store = checked_store().map_err(|error| (500, error))?;
+            let idx = find_idx(&store, id).ok_or((404, "账号不存在".into()))?;
+            let current = store["current_id"].as_str().unwrap_or("");
+            Ok(json!({"status": "authorized", "account": account_view(&store["accounts"][idx], current)}))
+        }
+        None => Err((404, "未找到正在进行的账号授权".into())),
+    }
+}
+
+fn route(method: &Method, path: &str, body: &Value) -> (u16, String) {
     match (method, path) {
         // ---------- 页面 ----------
         (Method::Get, "/" | "/index.html") => (200, INDEX_HTML.to_string()),
@@ -1373,7 +1522,10 @@ fn route(method: &Method, path: &str, url: &str, body: &Value) -> (u16, String) 
             json_resp(200, &json!({"ok": true}))
         },
         // ---------- 查询 ----------
-        (Method::Get, "/api/state") => json_resp(200, &state_view()),
+        (Method::Get, "/api/state") => {
+            let state = state_view();
+            json_resp(if state.get("error").is_some() { 500 } else { 200 }, &state)
+        }
         (Method::Post, "/api/accounts/order") => {
             let Some(ids) = body.get("ids").and_then(Value::as_array) else {
                 return err_resp(400, "ids must be an array of strings");
@@ -1381,7 +1533,7 @@ fn route(method: &Method, path: &str, url: &str, body: &Value) -> (u16, String) 
             if ids.iter().any(|v| !v.is_string()) {
                 return err_resp(400, "ids must be an array of strings");
             }
-            let store = load_store();
+            let store = match checked_store() { Ok(store) => store, Err(error) => return err_resp(500, &error) };
             match save_account_order(&store, &json!(ids)) {
                 Ok(order) => {
                     refresh_tray();
@@ -1390,22 +1542,11 @@ fn route(method: &Method, path: &str, url: &str, body: &Value) -> (u16, String) 
                 Err(e) => err_resp(500, &e),
             }
         },
-        (Method::Get, "/api/quota") => {
-            let query = url.split_once('?').map(|(_, q)| q).unwrap_or("");
-            let id = parse_query(query).get("id").cloned().unwrap_or_default();
-            let mut store = load_store();
-            match find_idx(&store, &id) {
-                Some(i) => {
-                    refresh_quota(&mut store["accounts"][i]);
-                    save_store(&store);
-                    let cur = store["current_id"].as_str().unwrap_or("");
-                    json_resp(200, &account_view(&store["accounts"][i], cur))
-                }
-                None => err_resp(404, "账号不存在"),
-            }
-        }
+        (Method::Get, "/api/quota") => err_resp(405, "请通过账号卡片的刷新按钮查询额度"),
         // ---------- 账号操作 ----------
         (Method::Post, "/api/add") => {
+            let guard = lock_store();
+            let mut store = match checked_store() { Ok(store) => store, Err(error) => return err_resp(500, &error) };
             // 优先收编 IDE 正在使用的账号（keyring 正源），无则退回 CLI 文件层
             let creds = ide_current_creds().or_else(read_live_creds);
             let Some(creds) = creds else {
@@ -1415,19 +1556,16 @@ fn route(method: &Method, path: &str, url: &str, body: &Value) -> (u16, String) 
                 return err_resp(400, "暂时无法识别当前账号邮箱，请在 Antigravity 中完成登录后重试");
             }
             let label = body.get("label").and_then(|v| v.as_str()).unwrap_or("");
-            let mut store = load_store();
             let Some(id) = reconcile_snapshot_account(&mut store, creds, Some(label)) else {
                 return err_resp(400, "当前登录快照的账号信息不一致或缺少续期凭据，请重新登录后重试");
             };
-            let id = id.as_str().unwrap_or("").to_string();
-            if let Some(i) = find_idx(&store, &id) {
-                refresh_quota(&mut store["accounts"][i]);
+            store["current_id"] = id.clone();
+            if let Err(error) = save_store(&store) {
+                return err_resp(500, &error);
             }
-            store["current_id"] = json!(id);
-            save_store(&store);
+            drop(guard);
             refresh_tray();
-            let cur = store["current_id"].as_str().unwrap_or("");
-            json_resp(200, &account_view(&store["accounts"][find_idx(&store, &id).unwrap()], cur))
+            archived_account_response(&store, id.as_str().unwrap_or(""))
         }
         (Method::Post, "/api/import") => {
             let creds = match body.get("creds") {
@@ -1450,16 +1588,15 @@ fn route(method: &Method, path: &str, url: &str, body: &Value) -> (u16, String) 
                 }
             }
             let label = body.get("label").and_then(|v| v.as_str()).unwrap_or("");
-            let mut store = load_store();
+            let guard = lock_store();
+            let mut store = match checked_store() { Ok(store) => store, Err(error) => return err_resp(500, &error) };
             let acc = upsert_account(&mut store, creds, Some(label));
-            let id = acc["id"].as_str().unwrap_or("").to_string();
-            if let Some(i) = find_idx(&store, &id) {
-                refresh_quota(&mut store["accounts"][i]);
+            if let Err(error) = save_store(&store) {
+                return err_resp(500, &error);
             }
-            save_store(&store);
+            drop(guard);
             refresh_tray();
-            let cur = store["current_id"].as_str().unwrap_or("");
-            json_resp(200, &account_view(&store["accounts"][find_idx(&store, &id).unwrap()], cur))
+            archived_account_response(&store, acc["id"].as_str().unwrap_or(""))
         }
         (Method::Post, "/api/switch") => {
             let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
@@ -1473,22 +1610,34 @@ fn route(method: &Method, path: &str, url: &str, body: &Value) -> (u16, String) 
         }
         (Method::Post, "/api/delete") => {
             let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
-            let mut store = load_store();
+            let guard = lock_store();
+            let mut store = match checked_store() { Ok(store) => store, Err(error) => return err_resp(500, &error) };
             let Some(idx) = find_idx(&store, id) else {
                 return err_resp(404, "账号不存在");
             };
-            store["accounts"].as_array_mut().unwrap().remove(idx);
+            let removed = store["accounts"].as_array_mut().unwrap().remove(idx);
             if store["current_id"].as_str() == Some(id) {
                 store["current_id"] = Value::Null;
             }
-            save_store(&store);
+            if let Err(error) = save_store(&store) { return err_resp(500, &error); }
+            drop(guard);
+            if let Some(QuotaAuthorization::Pending(cancelled)) = quota_authorizations()
+                .lock().unwrap_or_else(|e| e.into_inner()).get(id)
+            {
+                cancelled.store(true, Ordering::Relaxed);
+            }
+            if let Some(profile) = quota_profile_id(&removed).filter(|profile|
+                !store["accounts"].as_array().unwrap().iter().any(|a| quota_profile_id(a) == Some(*profile)))
+            {
+                retire_quota_profile(profile);
+            }
             refresh_tray();
             json_resp(200, &json!({"ok": true}))
         }
         (Method::Post, "/api/export") => {
             let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
             let path = body.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
-            let store = load_store();
+            let store = match checked_store() { Ok(store) => store, Err(error) => return err_resp(500, &error) };
             let Some(idx) = find_idx(&store, id) else {
                 return err_resp(404, "账号不存在");
             };
@@ -1509,8 +1658,32 @@ fn route(method: &Method, path: &str, url: &str, body: &Value) -> (u16, String) 
             }
             json_resp(200, &json!({"ok": true, "path": path}))
         }
-        (Method::Get, "/api/prefs") => json_resp(200, &load_prefs()),
+        (Method::Get, "/api/prefs") => {
+            let mut prefs = load_prefs();
+            let minutes = cli_quota_refresh_minutes(&prefs);
+            let hours = inactive_quota_refresh_hours(&prefs);
+            if !prefs.is_object() { prefs = json!({}); }
+            prefs[CLI_QUOTA_REFRESH_MIN] = json!(minutes);
+            prefs[INACTIVE_QUOTA_REFRESH_HOURS] = json!(hours);
+            json_resp(200, &prefs)
+        }
         (Method::Post, "/api/prefs") => {
+            if let Some(value) = body.get(INACTIVE_QUOTA_REFRESH_HOURS) {
+                if !value.as_u64().is_some_and(|hours| [0, 6, 12, 24].contains(&hours)) {
+                    return err_resp(400, "请选择关闭或每 6、12、24 小时刷新一次");
+                }
+                if let Err(error) = save_prefs_key_result(INACTIVE_QUOTA_REFRESH_HOURS, value.clone()) {
+                    return err_resp(500, &error);
+                }
+            }
+            if let Some(value) = body.get(CLI_QUOTA_REFRESH_MIN) {
+                if !value.as_u64().is_some_and(|minutes| minutes <= 60) {
+                    return err_resp(400, "CLI quota refresh interval must be between 0 and 60 minutes");
+                }
+                if let Err(error) = save_prefs_key_result(CLI_QUOTA_REFRESH_MIN, value.clone()) {
+                    return err_resp(500, &error);
+                }
+            }
             if let Some(t) = body.get("theme").and_then(|v| v.as_str()) {
                 if t == "light" || t == "dark" {
                     save_prefs_key("theme", json!(t));
@@ -1518,11 +1691,6 @@ fn route(method: &Method, path: &str, url: &str, body: &Value) -> (u16, String) 
             }
             if let Some(v) = body.get("close_to_tray").and_then(|v| v.as_bool()) {
                 save_prefs_key("close_to_tray", json!(v));
-            }
-            if let Some(v) = body.get("quota_refresh_min").and_then(|v| v.as_i64()) {
-                if (0..=60).contains(&v) {
-                    save_prefs_key("quota_refresh_min", json!(v));
-                }
             }
             if let Some(l) = body.get("lang").and_then(|v| v.as_str()) {
                 if l == "zh" || l == "en" {
@@ -1537,27 +1705,78 @@ fn route(method: &Method, path: &str, url: &str, body: &Value) -> (u16, String) 
         (Method::Post, "/api/rename") => {
             let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
             let label = body.get("label").and_then(|v| v.as_str()).unwrap_or("").trim();
-            let mut store = load_store();
+            let guard = lock_store();
+            let mut store = match checked_store() { Ok(store) => store, Err(error) => return err_resp(500, &error) };
             let Some(idx) = find_idx(&store, id) else {
                 return err_resp(404, "账号不存在");
             };
             if !label.is_empty() {
                 store["accounts"][idx]["label"] = json!(label);
-                save_store(&store);
+                if let Err(error) = save_store(&store) { return err_resp(500, &error); }
+                drop(guard);
                 refresh_tray();
             }
             let cur = store["current_id"].as_str().unwrap_or("");
             json_resp(200, &account_view(&store["accounts"][idx], cur))
         }
-        (Method::Post, "/api/refresh_all") => {
-            let mut store = load_store();
-            if let Some(arr) = store["accounts"].as_array_mut() {
-                for acc in arr.iter_mut() {
-                    refresh_quota(acc);
+        (Method::Post, "/api/quota") => {
+            let Some(id) = body["id"].as_str().filter(|id| !id.is_empty()) else {
+                return err_resp(400, "缺少账号 ID");
+            };
+            let refresh = QUOTA_REFRESH_LOCK.try_lock();
+            if let Some(last_seen) = body.get("after") {
+                match cached_quota_after(id, last_seen) {
+                    Ok(Some(account)) => return json_resp(200, &account),
+                    Ok(None) => {},
+                    Err((status, error)) => return err_resp(status, &error),
                 }
             }
-            save_store(&store);
-            json_resp(200, &state_view())
+            let Ok(_refresh) = refresh else {
+                return quota_busy_response();
+            };
+            match refresh_account_quota(id) {
+                Ok(account) => json_resp(200, &account),
+                Err((status, error)) => err_resp(status, &error),
+            }
+        }
+        (Method::Post, "/api/quota/authorize" | "/api/quota/auth_status") => {
+            let Some(id) = body["id"].as_str().filter(|id| !id.is_empty()) else {
+                return err_resp(400, "缺少账号 ID");
+            };
+            let result = if path == "/api/quota/authorize" { authorize_quota_account(id) }
+                else { quota_authorization_status(id) };
+            match result {
+                Ok(status) => json_resp(200, &status),
+                Err((status, error)) => err_resp(status, &error),
+            }
+        }
+        (Method::Post, "/api/refresh_all") => {
+            let Ok(_refresh) = QUOTA_REFRESH_LOCK.try_lock() else {
+                return quota_busy_response();
+            };
+            let (active, mut ids, skipped) = match quota_refresh_targets() {
+                Ok(targets) => targets,
+                Err((status, error)) => return err_resp(status, &error),
+            };
+            ids.sort_by_key(|id| Some(id.as_str()) != active.as_deref());
+            let mut accounts = Vec::new();
+            let mut failed = 0;
+            for id in ids {
+                let reuse = body.get("after").and_then(|after| after.get(&id))
+                    .map_or(Ok(None), |last_seen| cached_quota_after(&id, last_seen));
+                let result = reuse.and_then(|account| match account {
+                    Some(account) => Ok(account),
+                    None => refresh_account_quota(&id),
+                });
+                match result {
+                    Ok(account) => accounts.push(account),
+                    Err(_) => failed += 1,
+                }
+            }
+            json_resp(200, &json!({
+                "accounts": accounts,
+                "quota_refresh": {"updated_count": accounts.len(), "skipped_count": skipped, "failed_count": failed},
+            }))
         }
         (Method::Post, "/api/oauth_start") => match oauth_start() {
             Ok(url) => json_resp(200, &json!({"ok": true, "auth_url": url})),
@@ -1590,13 +1809,23 @@ fn handle_request(mut req: tiny_http::Request) {
     let method = req.method().clone();
     let url = req.url().to_string();
     let path = url.split('?').next().unwrap_or("").to_string();
+    if method == Method::Post && matches!(path.as_str(), "/api/quota/authorize" | "/api/quota/auth_status") {
+        let headers = req.headers();
+        let json = headers.iter().any(|header| header.field.equiv("Content-Type")
+            && header.value.as_str().split(';').next().is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json")));
+        if !json {
+            let _ = req.respond(Response::from_string(r#"{"error":"请通过账号菜单打开授权"}"#)
+                .with_status_code(415).with_header(Header::from_bytes("Content-Type", "application/json; charset=utf-8").unwrap()));
+            return;
+        }
+    }
     let mut body = Value::Null;
     if method == Method::Post {
         let mut s = String::new();
         let _ = req.as_reader().read_to_string(&mut s);
         body = serde_json::from_str(&s).unwrap_or(Value::Null);
     }
-    let (code, payload) = route(&method, &path, &url, &body);
+    let (code, payload) = route(&method, &path, &body);
     let ctype = if path.starts_with("/api") {
         "application/json; charset=utf-8"
     } else {
@@ -1654,8 +1883,13 @@ fn reconcile_snapshot_account(store: &mut Value, mut creds: Value, label: Option
 }
 
 fn bootstrap_first_account() {
-    let mut store = load_store();
+    let _guard = lock_store();
+    let mut store = match checked_store() { Ok(store) => store, Err(error) => { app_log(&error); return; } };
     let empty = store["accounts"].as_array().map(|a| a.is_empty()).unwrap_or(true);
+    if empty && load_prefs()["account_order"].as_array().is_some_and(|ids| !ids.is_empty()) {
+        app_log("账号库为空且存在历史账号排序，已跳过自动初始化");
+        return;
+    }
     let mut ide_id: Option<Value> = None;
     let mut dirty = false;
     // Resolve identity before adding; an expired keyring can outlive a new OAuth login.
@@ -1686,7 +1920,7 @@ fn bootstrap_first_account() {
         dirty = true;
     }
     if dirty {
-        save_store(&store);
+        if let Err(error) = save_store(&store) { app_log(&error); }
     }
 }
 
@@ -1784,11 +2018,11 @@ fn main() {
 
     if !startup_check {
         bootstrap_first_account();
+        recover_pending_quota_profiles();
     }
 
-    // 后台自动刷新"当前使用中"账号的额度（间隔见设置 quota_refresh_min，默认 5 分钟）
     if !startup_check {
-        std::thread::spawn(auto_quota_thread);
+        std::thread::spawn(auto_cli_quota_thread);
     }
 
     // 偏好：主题 + 上次窗口尺寸/位置
@@ -1889,7 +2123,10 @@ fn main() {
                         "restart_ide" => { let _ = restart_ide(); }
                         _ => {
                             if let Some(acc_id) = id.strip_prefix("acc:") {
-                                let _ = do_switch_by_id(acc_id);
+                                let acc_id = acc_id.to_owned();
+                                std::thread::spawn(move || {
+                                    let _ = do_switch_by_id(&acc_id);
+                                });
                             }
                         }
                     }
@@ -1922,17 +2159,69 @@ fn main() {
 }
 
 #[cfg(test)]
-mod quota_parsing_tests {
+mod archived_quota_tests {
     use super::*;
 
     #[test]
+    fn only_a_new_successful_official_snapshot_can_satisfy_a_waiting_refresh() {
+        let mut quota = json!({"source": "official_cli", "fetched_at": "2026-12-11T18:48:08+08:00"});
+        assert!(quota_finished_after(&quota, &json!("2026-12-11T10:46:29Z")));
+        assert!(!quota_finished_after(&quota, &json!("2026-12-11T10:48:08Z")));
+        assert!(quota_finished_after(&quota, &Value::Null));
+        quota["error"] = json!("previous error");
+        assert!(!quota_finished_after(&quota, &Value::Null));
+        quota["error"] = json!("");
+        quota["source"] = json!("archived");
+        assert!(!quota_finished_after(&quota, &Value::Null));
+    }
+
+    #[test]
+    fn low_frequency_attempt_survives_startup_with_the_same_preferences() {
+        let start = 1_800_000_000_000i64;
+        let mut prefs = json!({});
+        prefs[INACTIVE_QUOTA_REFRESH_HOURS] = json!(6);
+        assert!(inactive_quota_due(&prefs, start));
+        prefs[INACTIVE_QUOTA_LAST_ATTEMPT] = json!(start);
+        assert!(!inactive_quota_due(&prefs, start + 3_600_000));
+        assert!(inactive_quota_due(&prefs, start + 6 * 3_600_000));
+        prefs[INACTIVE_QUOTA_REFRESH_HOURS] = json!(0);
+        assert!(!inactive_quota_due(&prefs, start + 24 * 3_600_000));
+    }
+
+    #[test]
+    fn quota_refresh_requires_an_account_id_on_the_card_route() {
+        assert_eq!(route(&Method::Get, "/api/quota", &Value::Null).0, 405);
+        assert_eq!(route(&Method::Post, "/api/quota", &json!({"id": ""})).0, 400);
+        assert_eq!(route(&Method::Post, "/api/cli-quota/refresh", &Value::Null).0, 404);
+    }
+
+    #[test]
+    fn quota_matches_unique_native_login_and_ignores_stored_selection() {
+        let mut store = json!({"current_id": "old", "accounts": [
+            {"id": "old", "email": "old@example.invalid", "creds": {"refresh_token": "older"}},
+            {"id": "active", "email": "active@example.invalid", "creds": {"refresh_token": "shared"}}
+        ]});
+        let login = json!({"email": "ACTIVE@example.invalid", "refresh_token": "rotated"});
+        assert_eq!(matching_quota_account(&store, &login), Some(1));
+        let conflicting = json!({"email": "ACTIVE@example.invalid", "refresh_token": "older"});
+        assert_eq!(matching_quota_account(&store, &conflicting), None);
+        assert_eq!(matching_quota_account(&store, &json!({"refresh_token": "shared"})), Some(1));
+        assert_eq!(matching_quota_account(&store, &json!({})), None);
+        store["accounts"][0]["email"] = json!("active@example.invalid");
+        assert_eq!(matching_quota_account(&store, &login), None);
+    }
+
+    #[test]
     fn quota_view_keeps_verification_recovery_and_excludes_credentials() {
-        let body = json!({"error": {"status": "PERMISSION_DENIED", "message": "Verify account",
-            "details": [{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "VALIDATION_REQUIRED",
-                "metadata": {"validation_url": "https://accounts.google.com/v3/signin/continue?fixture=1"}}]}});
-        let error = CloudCodeError::from_http("retrieveUserQuotaSummary", 403, &body.to_string());
-        let mut acc = json!({"id": "fixture-account", "creds": {"access_token": "fixture-private-access", "refresh_token": "fixture-private-refresh"},
-            "quota": error.quota_failure(&json!("Google AI Pro"), "fixture-time")});
+        let mut acc = json!({
+            "id": "fixture-account",
+            "creds": {"access_token": "fixture-private-access", "refresh_token": "fixture-private-refresh"},
+            "quota": {
+                "tier": "Google AI Pro", "fetched_at": "fixture-time", "error": "Verify account",
+                "error_code": "VALIDATION_REQUIRED", "http_status": 403,
+                "validation_url": "https://accounts.google.com/v3/signin/continue?fixture=1"
+            }
+        });
         let view = account_view(&acc, "");
         assert_eq!(view["quota"]["error_code"], "VALIDATION_REQUIRED");
         assert_eq!(view["quota"]["http_status"], 403);
@@ -1949,120 +2238,6 @@ mod quota_parsing_tests {
         assert!(quota["http_status"].is_null());
     }
 
-    #[test]
-    fn auth_errors_keep_server_reason_and_do_not_try_another_host() {
-        for status in [401, 403] {
-            let server = Server::http("127.0.0.1:0").unwrap();
-            let fallback = Server::http("127.0.0.1:0").unwrap();
-            let host = format!("http://{}", server.server_addr());
-            let fallback_host = format!("http://{}", fallback.server_addr());
-            let worker = std::thread::spawn(move || {
-                let request = server.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
-                let body = json!({"error": {"status": if status == 401 { "UNAUTHENTICATED" } else { "PERMISSION_DENIED" },
-                    "details": [{"@type": "type.googleapis.com/google.rpc.ErrorInfo",
-                        "reason": if status == 401 { "ACCESS_TOKEN_EXPIRED" } else { "VALIDATION_REQUIRED" },
-                        "metadata": {"validation_url": "https://accounts.google.com/v3/signin/continue?fixture=1"}}]}});
-                request.respond(Response::from_string(body.to_string()).with_status_code(status)).unwrap();
-            });
-            let error = api_post_at_hosts("fixture-token", "retrieveUserQuotaSummary", &json!({}), &[&host, &fallback_host]).unwrap_err();
-            assert_eq!(error.status, Some(status));
-            assert_eq!(error.reason, if status == 401 { "ACCESS_TOKEN_EXPIRED" } else { "VALIDATION_REQUIRED" });
-            assert!(fallback.recv_timeout(Duration::from_millis(100)).unwrap().is_none());
-            worker.join().unwrap();
-        }
-    }
-
-    #[test]
-    fn quota_requests_advertise_argon_support_and_keep_accounts_separate() {
-        let server = Server::http("127.0.0.1:0").unwrap();
-        let host = format!("http://{}", server.server_addr());
-        let worker = std::thread::spawn(move || {
-            for (token, project, fraction) in [("fixture-a", "project-a", 0.74485415),
-                                              ("fixture-b", "project-b", 0.125)] {
-                let mut request = server.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
-                assert_eq!(request.url(), "/v1internal:retrieveUserQuotaSummary");
-                assert_eq!(request.method(), &Method::Post);
-                let header = |name: &'static str| request.headers().iter()
-                    .find(|h| h.field.equiv(name)).map(|h| h.value.as_str());
-                assert_eq!(header("Authorization"), Some(format!("Bearer {token}").as_str()));
-                let user_agent = header("User-Agent").unwrap();
-                // The upstream omits the third group for the old IDE identity.
-                let argon_capable = user_agent.starts_with("antigravity/cli/")
-                    && user_agent.contains("aidev_client")
-                    && user_agent.contains("auth_method=consumer");
-                let mut body = String::new();
-                request.as_reader().read_to_string(&mut body).unwrap();
-                assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), json!({"project": project}));
-                let mut groups = vec![
-                    json!({"displayName": "Gemini Models", "buckets": [{"window": "weekly", "remainingFraction": 1.0}]}),
-                    json!({"displayName": "Claude and GPT models", "buckets": [{"window": "5h", "remainingFraction": 1.0}]})
-                ];
-                if argon_capable {
-                    groups.push(json!({"displayName": "Gemini 4 Argon", "buckets": [
-                        {"bucketId": "gemini-argon-wtu-weekly", "window": "weekly", "remainingFraction": fraction}
-                    ]}));
-                }
-                request.respond(Response::from_string(json!({"groups": groups}).to_string())).unwrap();
-            }
-        });
-        for (token, project, expected) in [("fixture-a", "project-a", 74.5), ("fixture-b", "project-b", 12.5)] {
-            let summary = api_post_at_hosts(token, "retrieveUserQuotaSummary", &json!({"project": project}), &[&host]).unwrap();
-            let groups = parse_quota_groups(&summary);
-            assert_eq!(groups.len(), 3);
-            assert_eq!(groups[2], json!({"name": "Gemini 4 Argon", "buckets": [
-                {"window": "week", "pct": expected, "reset": ""}
-            ]}));
-        }
-        worker.join().unwrap();
-    }
-
-    #[test]
-    fn preserves_groups_and_real_windows_with_decimal_percentages() {
-        let groups = parse_quota_groups(&json!({"groups": [
-            {"displayName": "Gemini Models", "buckets": [
-                {"window": "FIVE_HOURS", "remainingFraction": 0.9983485, "resetTime": "five-reset"},
-                {"bucketId": "gemini-weekly", "remainingFraction": 0.99999, "resetTime": "week-reset"}
-            ]},
-            {"displayName": "Claude and GPT models", "buckets": [
-                {"window": "weekly", "remainingFraction": 0.0},
-                {"window": "5h", "remainingFraction": 1.0}
-            ]},
-            {"displayName": "Argon", "buckets": [
-                {"window": "weekly", "remainingFraction": 0.25}
-            ]}
-        ]}));
-        assert_eq!(groups.len(), 3);
-        assert_eq!(groups[0]["name"], "Gemini Models");
-        assert_eq!(groups[0]["buckets"], json!([
-            {"window": "week", "pct": 99.9, "reset": "week-reset"},
-            {"window": "5h", "pct": 99.8, "reset": "five-reset"}
-        ]));
-        assert_eq!(groups[1]["name"], "Claude and GPT models");
-        assert_eq!(groups[1]["buckets"][0]["pct"], 0.0);
-        assert_eq!(groups[1]["buckets"][1]["pct"], 100.0);
-        assert_eq!(groups[2], json!({"name": "Argon", "buckets": [
-            {"window": "week", "pct": 25.0, "reset": ""}
-        ]}));
-    }
-
-    #[test]
-    fn skips_missing_or_invalid_fractions_and_preserves_unknown_window_names() {
-        let groups = parse_quota_groups(&json!({"groups": [
-            {"displayName": "invalid", "buckets": [
-                {"window": "week"}, {"remainingFraction": null},
-                {"remainingFraction": "0.5"}, {"remainingFraction": -0.1},
-                {"remainingFraction": 1.01}
-            ]},
-            {"displayName": "future", "buckets": [
-                {"window": "24 hours", "remainingFraction": 0.5},
-                {"bucketId": "custom-month", "remainingFraction": 0.75}
-            ]}
-        ]}));
-        assert_eq!(groups, vec![json!({"name": "future", "buckets": [
-            {"window": "24 hours", "pct": 50.0, "reset": ""},
-            {"window": "custom-month", "pct": 75.0, "reset": ""}
-        ]})]);
-    }
 }
 
 #[cfg(test)]
@@ -2224,5 +2399,45 @@ mod account_order_tests {
         let store = json!({"accounts": [{"id":"a"}, {"id":"b"}, {"id":"c"}, {"id":"d"}]});
         assert_eq!(normalize_account_order(&store, &json!(["b", "stale", "b"]), &json!(["c", "a", "deleted"])), vec!["b", "c", "a", "d"]);
         assert_eq!(normalize_account_order(&store, &Value::Null, &json!(["c", "a"])), vec!["c", "a", "b", "d"]);
+    }
+}
+
+#[cfg(test)]
+mod archive_protection_tests {
+    use super::*;
+    #[test]
+    fn missing_and_invalid_archives_fail_closed_without_changing_files() {
+        let dir = std::env::temp_dir().join(format!("agy-archive-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let archive = dir.join("accounts.json");
+        let prefs = dir.join("prefs.json");
+        assert_eq!(load_store_at(&archive, &prefs).unwrap()["accounts"], json!([]));
+        std::fs::write(&prefs, br#"{"account_order":["prior"]}"#).unwrap();
+        assert!(load_store_at(&archive, &prefs).unwrap_err().contains("历史账号"));
+        assert!(!archive.exists());
+        std::fs::write(&prefs, b"{}").unwrap();
+        let backup = archive.with_extension("json.bak");
+        std::fs::write(&backup, b"backup evidence").unwrap();
+        assert!(load_store_at(&archive, &prefs).unwrap_err().contains("备份"));
+        std::fs::remove_file(&backup).unwrap();
+        for bytes in [b"{".as_slice(), br#"{"accounts":[],"current_id":4}"#.as_slice(), br#"{"accounts":{}}"#.as_slice(), br#"{"accounts":[{}],"current_id":null}"#.as_slice()] {
+            std::fs::write(&archive, bytes).unwrap();
+            assert!(load_store_at(&archive, &prefs).is_err());
+            assert_eq!(std::fs::read(&archive).unwrap(), bytes);
+        }
+        std::fs::write(&archive, br#"{"accounts":[],"current_id":null}"#).unwrap();
+        let previous = load_store_at(&archive, &prefs).unwrap();
+        let next = json!({"accounts":[{"id":"new", "creds":{}}], "current_id":"new"});
+        save_store_at(&archive, &prefs, &next).unwrap();
+        assert_eq!(read_json(&backup).unwrap(), previous);
+        assert_eq!(read_json(&archive).unwrap(), next);
+        std::fs::remove_file(&backup).unwrap();
+        std::fs::write(&archive, b"{").unwrap();
+        assert!(save_store_at(&archive, &prefs, &next).is_err());
+        assert_eq!(std::fs::read(&archive).unwrap(), b"{");
+        std::fs::remove_file(&archive).unwrap();
+        std::fs::write(&prefs, b"{").unwrap();
+        assert!(load_store_at(&archive, &prefs).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
