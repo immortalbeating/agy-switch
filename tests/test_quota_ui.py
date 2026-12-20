@@ -131,6 +131,76 @@ class QuotaUITests(unittest.TestCase):
         self.assertEqual(errors, [])
         return page, payload
 
+    def test_official_login_adds_profile_and_polls_request_id(self):
+        page, payload = self.open_ui(shared_groups())
+        payload["quota_profiles_supported"] = True
+        page.evaluate("loadState()")
+        page.wait_for_function("state.data.quota_profiles_supported === true")
+        requests = []
+        def start(route):
+            requests.append(route.request.post_data_json)
+            route.fulfill(json={"status": "pending", "request_id": "request-1"})
+        def complete(route):
+            requests.append(route.request.post_data_json)
+            account = copy.deepcopy(payload["accounts"][0])
+            account.update(id="new-account", quota_authorized=True, current=False)
+            payload["accounts"].append(account)
+            route.fulfill(json={"status": "verification_required", "account": account})
+        page.route("**/api/quota/authorize", start)
+        page.route("**/api/quota/auth_status", complete)
+        self.assertEqual(page.locator("#btnOauth").inner_text(), "官方登录")
+        page.evaluate("officialLogin(); officialLogin()")
+        page.wait_for_function("state.data.accounts.some(a => a.id === 'new-account')", timeout=7000)
+        self.assertEqual(requests, [{"add": True}, {"id": "request-1"}])
+        self.assertIn("验证", page.locator("#toast").inner_text())
+
+    def test_manual_refresh_reports_reused_cache(self):
+        page, payload = self.open_ui(shared_groups())
+        account = copy.deepcopy(payload["accounts"][0])
+        account["reused"] = True
+        page.route("**/api/quota", lambda route: route.fulfill(json=account))
+        page.evaluate("refreshOne('fixture-account')")
+        page.locator("#toast").filter(has_text="刚刚已同步").wait_for()
+
+    def test_official_login_with_failed_quota_can_retry_from_card(self):
+        page, payload = self.open_ui([], quota_extra={"fetched_at": None, "tier": ""})
+        payload["quota_profiles_supported"] = True
+        account = payload["accounts"][0]
+        page.evaluate("loadState()")
+        page.route("**/api/quota/authorize", lambda r: r.fulfill(json={"status": "pending", "request_id": "add-1"}))
+        def complete(route):
+            account.update(quota_authorized=True)
+            account["quota"].update(error="timeout", error_code="QUOTA_RETRY_REQUIRED", checked_at_ms=100)
+            route.fulfill(json={"status": "authorized", "account": account})
+        page.route("**/api/quota/auth_status", complete)
+        page.evaluate("officialLogin()")
+        self.assertIn("已保存登录", page.locator("#toast").inner_text())
+        self.assertTrue(page.locator(".q-error").is_visible())
+        account["quota"].update(error="", error_code="", groups=shared_groups(), checked_at_ms=200)
+        page.locator(".acc-refresh").click()
+        page.locator(".quota-table").wait_for(timeout=4000)
+        self.assertTrue(page.evaluate("state.data.accounts[0].quota_authorized"))
+
+    def test_desktop_quota_update_renders_before_next_state_poll(self):
+        page, payload = self.open_ui(shared_groups())
+        page.add_init_script("""
+            window.__TAURI__ = {event: {listen(name, handler, options) {
+                if (name === 'agy-quota-updated' && options.target === 'main') {
+                    window.fixtureQuotaUpdate = handler;
+                }
+                return Promise.resolve(() => {});
+            }}};
+        """)
+        page.reload()
+        page.locator(".acc").wait_for()
+        account = payload["accounts"][0]
+        quota = dict(account["quota"], fetched_at="2099-01-01T00:00:00Z", groups=three_groups())
+        page.evaluate("payload => window.fixtureQuotaUpdate({payload})", {"id": account["id"], "quota": quota})
+        page.get_by_text("Gemini 4 Argon", exact=True).wait_for(timeout=2000)
+        page.evaluate("payload => window.fixtureQuotaUpdate({payload})", {"id": account["id"], "quota": account["quota"]})
+        self.assertEqual(page.evaluate("state.data.accounts[0].quota.fetched_at"), quota["fetched_at"])
+        self.assertEqual(page.evaluate("state.data.accounts[0].label"), account["label"])
+
     def test_quota_settings_follow_desktop_capability(self):
         prefs = {"quota_inactive_refresh_hours": 12, "cli_quota_refresh_min": 5}
         page, payload = self.open_ui(shared_groups(), lang="en", prefs_extra=prefs)
@@ -415,6 +485,17 @@ class QuotaUITests(unittest.TestCase):
         page.wait_for_function("document.querySelectorAll('.quota-table tbody tr').length === 3")
         self.assertEqual(page.locator(".quota-table tbody .qtitle").all_text_contents(),
                          ["Gemini", "Gemini 4 Argon", "Claude / GPT"])
+
+    def test_switch_does_not_claim_success_if_the_active_login_is_still_different(self):
+        page, payload = self.open_ui(shared_groups())
+        target = dict(copy.deepcopy(payload["accounts"][0]), id="next", email="next@example.invalid", current=False)
+        payload["accounts"].append(target)
+        page.reload()
+        page.route("**/api/switch", lambda route: route.fulfill(json={"ok": True, "restart_needed": True}))
+        page.on("dialog", lambda dialog: dialog.accept())
+        page.locator('[data-account-id="next"] .btn-switch').click()
+        page.locator("#toast.err").filter(has_text="当前登录与目标账号不一致").wait_for(timeout=4000)
+        self.assertEqual(page.locator(".acc.current").get_attribute("data-account-id"), "fixture-account")
 
     def test_switch_moves_the_current_account_to_the_top_in_stable_order(self):
         page, payload = self.open_ui(three_groups())
@@ -818,8 +899,9 @@ class QuotaUITests(unittest.TestCase):
         page.locator('.acc-name').click()
         self.assertTrue(menu.is_hidden())
         toggle.click()
-        with page.expect_response(lambda response: '/api/quota' in response.url):
+        with page.expect_response(lambda response: '/api/quota' in response.url) as refresh:
             menu.locator('[data-action="refresh"]').click()
+        self.assertEqual(refresh.value.request.post_data_json, {"id": "fixture-account", "force_plan": True})
         self.assertTrue(menu.is_hidden())
         page.on('dialog', lambda dialog: dialog.accept('Renamed' if dialog.type == 'prompt' else None))
         toggle.click()
@@ -913,6 +995,104 @@ class QuotaUITests(unittest.TestCase):
                 page.wait_for_function("state.data.account_order?.join() === '1,0,2,3,4' && !ui.orderSaving")
                 self.assertEqual(self.card_order(page), ['2', '1', '0', '3', '4'])
                 self.assertEqual(page.locator('.dragging,.drop-before,.drop-after').count(), 0)
+
+    def test_missing_live_plan_does_not_restore_old_ultra_badge(self):
+        page, payload = self.open_ui(shared_groups(), quota_extra={"tier": "Google AI Ultra"})
+        account = payload["accounts"][0]
+        account["plan_type"] = "ultra-tier"
+        page.reload()
+        page.locator(".tier-ultra").wait_for()
+        account["quota"].update(tier="", fetched_at="2099-01-01T00:00:00Z")
+        page.locator(".acc-refresh").click()
+        page.locator(".tier-badge").wait_for(state="detached")
+        self.assertEqual(page.locator(".qbar").count(), 4)
+        account["quota"].update(tier="Google AI Pro", fetched_at="2099-01-02T00:00:00Z")
+        page.locator(".acc-refresh").click()
+        page.locator(".tier-pro").wait_for()
+
+    def test_inactive_team_login_binds_without_a_percentage(self):
+        page, payload = self.open_ui([], quota_extra={"tier": "", "fetched_at": None})
+        payload.update(quota_profiles_supported=True, current_id=None)
+        account = payload["accounts"][0]
+        account.update(current=False, quota_authorized=False)
+        page.reload()
+        page.locator(".acc").wait_for()
+        def completed(route):
+            account.update(quota_authorized=True)
+            account["quota"].update(summary_kind="team", checked_at_ms=100,
+                                    fetched_at="2026-12-21T01:00:00Z")
+            route.fulfill(json={"status": "authorized", "account": account})
+        page.route("**/api/quota/authorize", lambda route: route.fulfill(json={"status": "pending"}))
+        page.route("**/api/quota/auth_status", completed)
+        page.locator(".acc-menu-toggle").click()
+        page.locator('[data-action="authorize-quota"]').click()
+        page.locator(".quota-summary").filter(has_text="Gemini 团队额度").wait_for(timeout=7500)
+        self.assertTrue(page.evaluate("state.data.accounts[0].quota_authorized"))
+        self.assertEqual(page.locator("#toast").inner_text(), "额度查询已授权")
+        page.reload()
+        page.on("dialog", lambda dialog: dialog.accept())
+        page.locator(".btn-switch").click()
+        page.locator(".acc.current .q-info").wait_for(timeout=5000)
+        self.assertEqual(page.locator(".q-error, .q-empty, [role=progressbar]").count(), 0)
+
+    def test_team_summary_and_return_to_percentage_quota(self):
+        page, payload = self.open_ui([], width=320, quota_extra={
+            "summary_kind": "unspecified", "tier": "Gemini Team Standard"})
+        self.assertEqual(page.locator(".tier-badge").inner_text(), "TEAM")
+        self.assertIn("Gemini 团队额度", page.locator(".q-info").inner_text())
+        self.assertEqual(page.locator(".q-empty, .q-error, [role=progressbar]").count(), 0)
+        page.locator(".acc-expand").click()
+        self.assertEqual(page.locator(".quota-summary").inner_text(), "Gemini 团队额度")
+        payload["accounts"][0]["quota"].update(groups=shared_groups(), summary_kind=None,
+            tier="Google AI Pro", fetched_at="2099-01-01T00:00:00Z")
+        page.locator(".acc-refresh").click()
+        page.locator(".tier-pro").wait_for()
+        self.assertIn("99.8%", page.locator(".quota-summary").inner_text())
+        self.assertEqual(page.locator(".q-info").count(), 0)
+
+    def test_summary_does_not_infer_team_from_empty_groups(self):
+        page, _ = self.open_ui([], width=320, lang="en", theme="dark",
+            quota_extra={"summary_kind": "unspecified", "tier": ""})
+        self.assertIn("Synced", page.locator(".q-info").inner_text())
+        self.assertEqual(page.locator(".tier-badge").count(), 0)
+        self.assertEqual(page.evaluate("quotaInfoLabel({summary_kind:'team'})"), "Gemini Teams Quota")
+        self.assertEqual(page.evaluate("quotaInfoLabel({summary_kind:'starter'})"), "Antigravity Starter Quota")
+        self.assertEqual(page.evaluate("quotaInfoLabel({summary_kind:'workspace'})"), "Workspace AI Credits")
+        self.assertEqual(page.evaluate("quotaInfoLabel({groups:[]})"), "")
+
+    def test_new_inactive_account_shows_verification_then_refreshes_without_login(self):
+        page, payload = self.open_ui([], quota_extra={"fetched_at": None})
+        payload.update(quota_profiles_supported=True, current_id=None)
+        account = payload["accounts"][0]
+        account.update(current=False, quota_authorized=False)
+        page.reload()
+        page.locator(".acc").wait_for()
+        self.assertFalse(page.locator(".acc-details").is_visible())
+        link = "https://accounts.google.com/signin/continue?fixture=1"
+        pending = copy.deepcopy(account)
+        pending["quota_authorized"] = True
+        pending["quota"].update(error="verification", error_code="VALIDATION_REQUIRED",
+                                http_status=403, validation_url=link, checked_at_ms=100)
+        page.route("**/api/quota/authorize", lambda route: route.fulfill(json={"status": "pending"}))
+        page.route("**/api/quota/auth_status", lambda route: route.fulfill(json={
+            "status": "verification_required", "account": pending}))
+        page.locator(".acc-menu-toggle").click()
+        page.locator('[data-action="authorize-quota"]').click()
+        page.locator(".q-verify").wait_for(timeout=7000)
+        self.assertEqual(page.locator(".q-verify").get_attribute("href"), link)
+        self.assertFalse(page.locator(".acc-expand").is_visible())
+        self.assertTrue(page.evaluate("state.data.accounts[0].quota_authorized"))
+        self.assertEqual(page.locator("#toast").inner_text(), "需要验证账号")
+        page.evaluate("loadState()")
+        self.assertTrue(page.locator(".q-verify").is_visible())
+        account.update(quota_authorized=True)
+        account["quota"].update(groups=shared_groups(), fetched_at="2026-12-17T10:00:00Z", checked_at_ms=200)
+        page.locator(".acc-refresh").click()
+        page.locator(".quota-summary-item").first.wait_for()
+        self.assertEqual(page.locator(".q-verify").count(), 0)
+        page.evaluate("old => { if (mergeAccountQuota(old)) render(); }", pending)
+        self.assertEqual(page.locator(".q-verify").count(), 0)
+        self.assertEqual(page.locator(".quota-summary-item").count(), 2)
 
     def test_verification_opens_only_the_official_link_and_refresh_can_recover(self):
         url = "https://accounts.google.com/v3/signin/continue?fixture=1&continue=https%3A%2F%2Fdevelopers.google.com%2F"

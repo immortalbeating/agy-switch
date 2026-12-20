@@ -31,7 +31,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-APP_VERSION = "1.3.10"
+APP_VERSION = "1.4.0"
 HOME = Path.home()
 GEMINI_DIR = HOME / ".gemini"
 LIVE_CREDS = GEMINI_DIR / "oauth_creds.json"
@@ -441,14 +441,17 @@ def restart_ide():
 
 def account_view(acc, current_id):
     q = acc.get("quota") or {}
+    tier = q.get("reported_tier") if q.get("source") == "official_cli" else q.get("tier") or acc.get("plan_type")
     return {
         "id": acc["id"], "label": acc.get("label"), "email": acc.get("email"),
         "plan_type": acc.get("plan_type"), "notch": acc.get("notch"),
         "added_at": acc.get("added_at"), "current": acc["id"] == current_id,
         "quota": {
-            "fetched_at": q.get("fetched_at"), "tier": q.get("tier") or acc.get("plan_type"),
+            "fetched_at": q.get("fetched_at"), "tier": tier or "",
+            "tier_checked_at_ms": q.get("tier_checked_at_ms"),
             "error": q.get("error"), "models": q.get("models") or [],
             "groups": q.get("groups") or [],
+            "summary_kind": q.get("summary_kind"),
             "error_code": q.get("error_code") or "", "http_status": q.get("http_status"),
             "validation_url": (_safe_validation_url(q.get("validation_url"))
                                if q.get("http_status") == 403 and q.get("error_code") == "VALIDATION_REQUIRED" else ""),

@@ -36,6 +36,13 @@ class AccountQuotaTests(unittest.TestCase):
         for invalid in ("http://accounts.google.com/", "https://accounts.google.com.evil.test/", "https://user@accounts.google.com/", "https://accounts.google.com:444/", "https://accounts.google.com:bad/"):
             self.assertEqual(self.app._safe_validation_url(invalid), "")
 
+    def test_archived_cli_plan_requires_explicit_report(self):
+        account = {"id": "test", "plan_type": "ultra-tier",
+                   "quota": {"source": "official_cli", "tier": "Google AI Ultra"}}
+        self.assertEqual(self.app.account_view(account, "")["quota"]["tier"], "")
+        account["quota"]["reported_tier"] = "Google AI Pro"
+        self.assertEqual(self.app.account_view(account, "")["quota"]["tier"], "Google AI Pro")
+
     def test_refresh_routes_preserve_history_without_starting_process(self):
         app = self.app
         historical = {"fetched_at": "past", "models": [{"id": "old", "pct": 13}],

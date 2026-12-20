@@ -17,18 +17,81 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tiny_http::{Header, Method, Response, Server};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
-use tauri::Manager;
-use windows_sys::Win32::Security::Credentials::{CredFree, CredReadW, CredWriteW, CREDENTIALW};
+use tauri::{Emitter, Manager};
+use windows_sys::Win32::Foundation::ERROR_NOT_FOUND;
+use windows_sys::Win32::Security::Credentials::{CredDeleteW, CredFree, CredReadW, CredWriteW, CREDENTIALW};
 
 mod local_network;
 use local_network::{bind_loopback, InstanceGuard, InstanceInfo};
 mod cloud_code_error;
 mod official_quota;
+use official_quota::Usage;
 
 static INSTANCE_INFO: OnceLock<InstanceInfo> = OnceLock::new();
 static STARTUP_CHECK_DIR: OnceLock<PathBuf> = OnceLock::new();
 static CLI_LOGIN_LOCK: Mutex<()> = Mutex::new(());
-static QUOTA_REFRESH_LOCK: Mutex<()> = Mutex::new(());
+static BATCH_LOCK: Mutex<()> = Mutex::new(());
+static SWITCH_TARGET: Mutex<Option<String>> = Mutex::new(None);
+
+struct SwitchIntent;
+
+impl SwitchIntent {
+    fn begin(id: &str) -> Result<Self, String> {
+        let mut target = SWITCH_TARGET.lock().unwrap_or_else(|e| e.into_inner());
+        if target.is_some() { return Err("正在切换账号，请稍后重试".into()); }
+        *target = Some(id.to_owned());
+        Ok(Self)
+    }
+}
+
+impl Drop for SwitchIntent {
+    fn drop(&mut self) {
+        *SWITCH_TARGET.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+// Synchronize only work sharing the same CLI login directory. Never wait on
+// this mutex while holding the account store lock.
+#[derive(Default)]
+struct ProfileActivity {
+    verified: Option<VerifiedLogin>,
+}
+
+struct VerifiedLogin {
+    account: String,
+    time: Instant,
+    revision: official_quota::LoginRevision,
+}
+
+impl VerifiedLogin {
+    fn matches(&self, id: &str, profile: uuid::Uuid) -> bool {
+        self.account == id && self.time.elapsed() < Duration::from_secs(300)
+            && official_quota::login_revision(&quota_profile_path(profile)).as_ref() == Some(&self.revision)
+    }
+}
+
+type ProfileLocks = HashMap<uuid::Uuid, Arc<Mutex<ProfileActivity>>>;
+
+fn profile_locks() -> MutexGuard<'static, ProfileLocks> {
+    static PROFILES: OnceLock<Mutex<ProfileLocks>> = OnceLock::new();
+    PROFILES.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn profile_activity(profile: uuid::Uuid) -> Arc<Mutex<ProfileActivity>> {
+    profile_locks().entry(profile).or_default().clone()
+}
+
+fn record_login_check(activity: &mut ProfileActivity, profile: uuid::Uuid, view: &Value) {
+    activity.verified = None;
+    if view["quota"]["error"].as_str() != Some("") { return; }
+    if let Some(revision) = official_quota::login_revision(&quota_profile_path(profile)) {
+        activity.verified = Some(VerifiedLogin {
+            account: view["id"].as_str().unwrap_or_default().to_owned(),
+            time: Instant::now(),
+            revision,
+        });
+    }
+}
 
 // ============================ 常量 ========================================
 
@@ -181,8 +244,10 @@ fn recover_pending_quota_profiles() {
 
 fn retire_quota_profile(profile: uuid::Uuid) {
     std::thread::spawn(move || {
-        let _refresh = QUOTA_REFRESH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let activity = profile_activity(profile);
+        let _guard = activity.lock().unwrap_or_else(|e| e.into_inner());
         remove_quota_profile(profile);
+        profile_locks().remove(&profile);
     });
 }
 
@@ -277,7 +342,8 @@ fn build_tray_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<ta
     // 账号快捷切换子菜单（● 当前 / ○ 其他）
     let sub = Submenu::with_id(app, "accounts", s_switch, true)?;
     let store = load_store();
-    let current_id = store.get("current_id").and_then(|v| v.as_str()).unwrap_or("");
+    let current_id = ide_current_creds().ok()
+        .and_then(|native| current_account_id(&store, &[native, read_live_creds()])).unwrap_or("");
     let mut accounts = store["accounts"].as_array().cloned().unwrap_or_default();
     let order = normalize_account_order(&store, &Value::Null, &load_prefs()["account_order"]);
     accounts.sort_by_key(|acc| {
@@ -341,16 +407,64 @@ fn show_main_window(app: &tauri::AppHandle) {
 
 /// 按账号 id 执行切换（REST 与托盘菜单共用）
 fn do_switch_by_id(id: &str) -> Result<Option<String>, String> {
+    let _switch = SwitchIntent::begin(id)?;
+    let binding = {
+        let _guard = lock_store();
+        let store = checked_store()?;
+        let idx = find_idx(&store, id).ok_or("账号不存在")?;
+        quota_profile_id(&store["accounts"][idx])
+    };
+    let activity = binding.map(profile_activity);
+    let mut guard = activity.as_ref().map(|lock| lock.lock().unwrap_or_else(|e| e.into_inner()));
+    if let (Some(profile), Some(state)) = (binding, guard.as_deref_mut()) {
+        if !can_reuse_login(id, profile, state)? {
+            let view = refresh_profile_quota(id, profile, state).map_err(|(_, error)| error)?;
+            if view["quota"]["error_code"] == "VALIDATION_REQUIRED" {
+                return Err("请先在此账号卡片完成 Google 验证，再切换账号".into());
+            }
+        }
+    }
     let prev = {
         let _login = CLI_LOGIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _guard = lock_store();
         let mut store = checked_store()?;
         let idx = find_idx(&store, id).ok_or("账号不存在")?;
-        let acc = store["accounts"][idx].clone();
+        let mut acc = store["accounts"][idx].clone();
+        if quota_profile_id(&acc) != binding {
+            return Err("切换期间账号授权已改变，请重试".into());
+        }
+        if let Some(profile) = binding {
+            let email = login_email(&acc).ok_or("无法核对目标邮箱")?;
+            let path = quota_profile_path(profile);
+            let raw = official_quota::login_for_switch(&path, email)?;
+            if let Some(check) = guard.as_ref().and_then(|state| state.verified.as_ref()) {
+                if official_quota::login_revision(&path).as_ref() != Some(&check.revision) {
+                    return Err("登录文件已更新，请重新切换".into());
+                }
+            }
+            acc["creds"] = ide_creds_from_blob(&raw).ok_or("独立登录身份不一致，请重新授权")?;
+        } else if acc["creds"]["_client_key"].is_string() && !acc["creds"]["_ide_blob"].is_string() {
+            return Err("请从账号菜单完成「授权额度查询」后再切换，旧 OAuth 登录无法用于官方客户端".into());
+        }
         switch_to(&mut store, &acc)
     };
     refresh_tray();
     prev
+}
+
+fn can_reuse_login(id: &str, profile: uuid::Uuid, activity: &ProfileActivity) -> Result<bool, String> {
+    let Some(check) = activity.verified.as_ref() else { return Ok(false) };
+    if !check.matches(id, profile) { return Ok(false); }
+    let path = quota_profile_path(profile);
+    let _guard = lock_store();
+    let store = checked_store()?;
+    let index = verified_profile_index(&store, id, profile).map_err(|(_, error)| error)?;
+    let account = &store["accounts"][index];
+    if !quota_finished_after(&account["quota"], &Value::Null) { return Ok(false); }
+    let email = login_email(account).ok_or("无法核对目标邮箱")?;
+    let raw = official_quota::login_for_switch(&path, email)?;
+    Ok(ide_creds_from_blob(&raw).and_then(|login| login["expiry_date"].as_i64())
+        .is_some_and(|expiry| expiry > now_ms() + 90_000))
 }
 
 fn http_client() -> &'static reqwest::blocking::Client {
@@ -364,45 +478,68 @@ fn http_client() -> &'static reqwest::blocking::Client {
 }
 
 // ==================== IDE 凭据（Windows 凭据管理器 keyring） ================
-// Antigravity IDE 把登录凭据存在系统凭据管理器 `gemini:antigravity` 条目里，
-// blob 为 UTF-8 JSON: {auth_method, id_token(JWT，含邮箱), token{access_token,
-// token_type, refresh_token, expiry}}。~/.gemini/oauth_creds.json 只是 CLI 兼容层。
+// The shared App/CLI login supersedes the legacy slot even when both exist.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LoginSlot { Unified, Legacy }
 
-const KEYRING_TARGET: &str = "gemini:antigravity";
-const KEYRING_USER: &str = "antigravity";
+impl LoginSlot {
+    fn user(self) -> &'static str {
+        match self {
+            Self::Unified => "antigravity-unified",
+            Self::Legacy => "antigravity",
+        }
+    }
+
+    fn target(self) -> Vec<u16> {
+        format!("gemini:{}", self.user()).encode_utf16().chain([0]).collect()
+    }
+}
+
+struct NativeLogin {
+    slot: LoginSlot,
+    blob: String,
+    revision: u64,
+}
+
 const CRED_TYPE_GENERIC: u32 = 1;
 const CRED_PERSIST_LOCAL_MACHINE: u32 = 2;
 
-fn keyring_read_blob() -> Option<String> {
-    keyring_read_entry().map(|(blob, _)| blob)
+fn preferred_login(read: impl Fn(LoginSlot) -> Result<Option<NativeLogin>, String>) -> Result<Option<NativeLogin>, String> {
+    match read(LoginSlot::Unified)? {
+        Some(login) => Ok(Some(login)),
+        None => read(LoginSlot::Legacy),
+    }
 }
 
-fn keyring_read_entry() -> Option<(String, u64)> {
+fn keyring_read_entry(slot: LoginSlot) -> Result<Option<NativeLogin>, String> {
     unsafe {
         let mut ptr: *mut CREDENTIALW = std::ptr::null_mut();
-        let target: Vec<u16> = KEYRING_TARGET.encode_utf16().chain([0]).collect();
-        if CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut ptr) == 0 || ptr.is_null() {
-            return None;
+        let target = slot.target();
+        if CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut ptr) == 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(ERROR_NOT_FOUND as i32) { return Ok(None); }
+            return Err(format!("无法读取 Antigravity 登录：{error}"));
         }
+        if ptr.is_null() { return Err("Antigravity 登录不可用".into()); }
         let blob = ((*ptr).CredentialBlobSize, (*ptr).CredentialBlob);
         let written = (*ptr).LastWritten;
         let revision = (u64::from(written.dwHighDateTime) << 32) | u64::from(written.dwLowDateTime);
         let out = if blob.0 > 0 && !blob.1.is_null() {
             let bytes = std::slice::from_raw_parts(blob.1, blob.0 as usize);
-            String::from_utf8(bytes.to_vec()).ok().map(|text| (text, revision))
+            String::from_utf8(bytes.to_vec()).ok().map(|blob| NativeLogin { slot, blob, revision })
         } else {
             None
         };
         CredFree(ptr as *const _);
-        out
+        out.map(Some).ok_or_else(|| "Antigravity 登录格式无法识别".into())
     }
 }
 
-fn keyring_write_blob(blob: &str) -> Result<(), String> {
+fn keyring_write_blob(slot: LoginSlot, blob: &str) -> Result<(), String> {
     unsafe {
         let mut data = blob.as_bytes().to_vec();
-        let target: Vec<u16> = KEYRING_TARGET.encode_utf16().chain([0]).collect();
-        let user: Vec<u16> = KEYRING_USER.encode_utf16().chain([0]).collect();
+        let target = slot.target();
+        let user: Vec<u16> = slot.user().encode_utf16().chain([0]).collect();
         let cred = CREDENTIALW {
             Flags: 0,
             Type: CRED_TYPE_GENERIC,
@@ -447,7 +584,11 @@ fn ide_creds_from_blob(blob: &str) -> Option<Value> {
         .find_map(|id_token| decode_id_token_email(id_token)
             .filter(|email| !email.trim().is_empty())
             .map(|email| (id_token, email)));
-    let email = identity.as_ref().map(|(_, email)| email.as_str()).unwrap_or_default();
+    let email = v["id_token_email"].as_str().map(str::trim).filter(|s| !s.is_empty())
+        .or_else(|| identity.as_ref().map(|(_, email)| email.as_str())).unwrap_or_default();
+    if identity.as_ref().is_some_and(|(_, jwt_email)| !jwt_email.eq_ignore_ascii_case(email)) {
+        return None;
+    }
     let expiry_ms = tok
         .get("expiry")
         .and_then(|e| e.as_str())
@@ -509,12 +650,41 @@ fn blob_from_creds(creds: &Value, fresh: bool) -> String {
     json!({"auth_method": "consumer", "token": token}).to_string()
 }
 
-/// IDE 当前登录凭据（keyring 正源），邮箱经三级回退解析：
-/// id_token -> 账号库按 refresh_token 匹配 -> userinfo 接口。
-/// （IDE 刷新 token 后重写 blob 会丢掉 id_token，故不能只靠它。）
-fn ide_current_creds() -> Option<Value> {
-    let blob = keyring_read_blob()?;
-    let mut creds = ide_creds_from_blob(&blob)?;
+fn switch_blob(acc: &Value, slot: LoginSlot) -> Result<String, String> {
+    let creds = &acc["creds"];
+    let raw = blob_from_creds(creds, false);
+    let parsed = ide_creds_from_blob(&raw).ok_or("账号登录快照无效，请重新登录")?;
+    let email = login_email(acc).or_else(|| login_email(creds)).or_else(|| login_email(&parsed));
+    if let Some(expected) = email {
+        if [login_email(creds), login_email(&parsed)].into_iter().flatten()
+            .any(|actual| !actual.eq_ignore_ascii_case(expected))
+        {
+            return Err("账号存档与登录邮箱不一致，已停止切换".into());
+        }
+    }
+    if !same_refresh_token(acc, &parsed) {
+        return Err("登录快照与账号存档不匹配或缺少续期凭据，请重新登录".into());
+    }
+    let mut native: Value = serde_json::from_str(&raw).map_err(|_| "账号登录快照无效")?;
+    if slot == LoginSlot::Legacy {
+        if native["unified"] != true { return Ok(raw); }
+        let fields = native.as_object_mut().ok_or("账号登录快照无效")?;
+        fields.remove("unified");
+        fields.remove("writer_id");
+        return Ok(native.to_string());
+    }
+    let email = email.ok_or("无法核对统一登录的账号邮箱，请重新登录")?;
+    native["unified"] = json!(true);
+    native["id_token_email"] = json!(email);
+    Ok(native.to_string())
+}
+
+fn ide_current_creds() -> Result<Option<Value>, String> {
+    preferred_login(keyring_read_entry)?.as_ref().map(resolve_native_login).transpose()
+}
+
+fn resolve_native_login(entry: &NativeLogin) -> Result<Value, String> {
+    let mut creds = ide_creds_from_blob(&entry.blob).ok_or("Antigravity 登录快照无效或身份冲突")?;
     let mut email = creds["email"].as_str().filter(|s| !s.is_empty()).map(String::from);
     if email.is_none() {
         let rt = creds["refresh_token"].as_str().unwrap_or("");
@@ -538,19 +708,9 @@ fn ide_current_creds() -> Option<Value> {
             email = fetch_email(at);
         }
     }
-    if let Some(e) = email {
-        creds["email"] = json!(e);
-    }
-    Some(creds)
-}
-
-/// IDE 当前登录的账号
-fn ide_email() -> Option<String> {
-    ide_current_creds()?
-        .get("email")
-        .and_then(|e| e.as_str())
-        .filter(|s| !s.is_empty())
-        .map(String::from)
+    let email = email.filter(|s| !s.trim().is_empty()).ok_or("无法识别当前 Antigravity 登录，请在官方应用确认账号")?;
+    creds["email"] = json!(email);
+    Ok(creds)
 }
 
 // ============================ 文件与存储 ===================================
@@ -745,41 +905,121 @@ fn fetch_email(token: &str) -> Option<String> {
 
 // ============================ 切换 ========================================
 
+// Keep originals in memory until the native login, compatibility files and
+// archive agree. Never roll back over an independent sign-in by another client.
+struct LoginFile {
+    path: PathBuf,
+    before: Option<Value>,
+    after: Value,
+}
+
+impl LoginFile {
+    fn prepare(path: PathBuf, after: Value) -> Result<Self, String> {
+        let before = if path.try_exists().map_err(|e| e.to_string())? {
+            Some(read_json(&path).ok_or("无法读取原登录文件，已停止切换")?)
+        } else { None };
+        Ok(Self { path, before, after })
+    }
+
+    fn restore(&self) -> Result<(), String> {
+        if read_json(&self.path).as_ref() != Some(&self.after) {
+            return Err("登录文件已被其他程序更新".into());
+        }
+        match &self.before {
+            Some(value) => atomic_write_json(&self.path, value),
+            None => std::fs::remove_file(&self.path).map_err(|e| e.to_string()),
+        }
+    }
+}
+
+fn restore_native(slot: LoginSlot, before: Option<&NativeLogin>, written: &str) -> Result<(), String> {
+    if !keyring_read_entry(slot)?.is_some_and(|entry| entry.blob == written) {
+        return Err("原生登录已被其他程序更新".into());
+    }
+    if let Some(original) = before { return keyring_write_blob(slot, &original.blob); }
+    if unsafe { CredDeleteW(slot.target().as_ptr(), CRED_TYPE_GENERIC, 0) } == 0 {
+        return Err("无法撤销新建的登录记录".into());
+    }
+    Ok(())
+}
+
 fn switch_to(store: &mut Value, acc: &Value) -> Result<Option<String>, String> {
-    let prev = ide_email().or_else(live_email);
-    // 1. 保全当前登录（IDE keyring 正源 + CLI 文件层，绝不丢号）
-    if let Some(cur) = ide_current_creds() {
-        let ce = cur.get("email").and_then(|e| e.as_str()).unwrap_or("").to_string();
-        let target = acc.get("email").and_then(|e| e.as_str()).unwrap_or("");
-        if !ce.is_empty() && ce != target {
-            let _ = reconcile_snapshot_account(store, cur, None);
+    let original = preferred_login(keyring_read_entry)?;
+    let slot = original.as_ref().map(|entry| entry.slot).unwrap_or(LoginSlot::Unified);
+    let target = switch_blob(acc, slot)?;
+    // Clients migrating from legacy storage can still read the old entry at
+    // startup. Write both formats from the same validated login.
+    let mut changes = vec![(slot, original.as_ref(), target)];
+    let legacy;
+    if slot == LoginSlot::Unified {
+        legacy = keyring_read_entry(LoginSlot::Legacy)?;
+        changes.push((LoginSlot::Legacy, legacy.as_ref(), switch_blob(acc, LoginSlot::Legacy)?));
+    }
+    let current = original.as_ref().map(resolve_native_login).transpose()?;
+    let prev = current.as_ref().and_then(login_email).map(str::to_owned).or_else(live_email);
+    let clean = clean_creds(&acc["creds"]);
+    let mut files = vec![LoginFile::prepare(live_creds(), clean.clone())?];
+    for login in [current.as_ref(), files[0].before.as_ref()].into_iter().flatten() {
+        if login_email(login).is_some() && !same_refresh_token(acc, login) {
+            reconcile_snapshot_account(store, login.clone(), None)
+                .ok_or("无法安全保存当前登录，请核对账号后重试")?;
         }
     }
-    if let Some(cur) = read_live_creds() {
-        let ce = cur.get("email").and_then(|e| e.as_str()).unwrap_or("").to_string();
-        let target = acc.get("email").and_then(|e| e.as_str()).unwrap_or("");
-        if !ce.is_empty() && ce != target {
-            let _ = reconcile_snapshot_account(store, cur, None);
-        }
-    }
-    // 2. 目标凭据写回两个凭据源（keyring 带 _ide_blob 时字节级还原）
-    keyring_write_blob(&blob_from_creds(&acc["creds"], false))?;
-    atomic_write_json(&live_creds(), &clean_creds(&acc["creds"]))?;
     if legacy_creds().exists() {
-        let _ = atomic_write_json(&legacy_creds(), &clean_creds(&acc["creds"]));
+        files.push(LoginFile::prepare(legacy_creds(), clean)?);
     }
-    // 3. 更新活动账号记录
     if live_accounts().exists() {
-        let mut ga = read_json(&live_accounts()).unwrap_or_else(|| json!({}));
-        if let Some(em) = acc.get("email").and_then(|e| e.as_str()) {
-            if !em.is_empty() {
-                ga["active"] = json!(em);
+        if let Some(email) = login_email(acc) {
+            let mut file = LoginFile::prepare(live_accounts(), Value::Null)?;
+            let mut accounts = file.before.clone().filter(Value::is_object).ok_or("无法读取活动账号记录")?;
+            accounts["active"] = json!(email);
+            file.after = accounts;
+            files.push(file);
+        }
+    }
+    let revision = |entry: &NativeLogin| (entry.slot, entry.revision);
+    if preferred_login(keyring_read_entry)?.as_ref().map(revision) != original.as_ref().map(revision) {
+        return Err("登录状态已改变，请重试切换".into());
+    }
+    let mut native_written = 0;
+    let mut written = 0;
+    let commit = (|| -> Result<(), String> {
+        for (key, before, value) in &changes {
+            if keyring_read_entry(*key)?.as_ref().map(revision) != before.map(revision) {
+                return Err("登录状态已改变，请重试切换".into());
+            }
+            keyring_write_blob(*key, value)?;
+            native_written += 1;
+        }
+        for file in &files {
+            if file.path.try_exists().map_err(|e| e.to_string())? != file.before.is_some()
+                || read_json(&file.path) != file.before
+            {
+                return Err("登录文件已被其他程序更新，请重试".into());
+            }
+            atomic_write_json(&file.path, &file.after)?;
+            written += 1;
+        }
+        for (key, _, value) in &changes {
+            let actual = keyring_read_entry(*key)?.ok_or("未读取到切换后的登录")?;
+            if actual.blob != *value {
+                return Err("Antigravity 登录回读不一致，请重新切换".into());
             }
         }
-        atomic_write_json(&live_accounts(), &ga)?;
+        store["current_id"] = acc["id"].clone();
+        save_store(store)
+    })();
+    if let Err(error) = commit {
+        let mut restored = true;
+        for file in files[..written].iter().rev() {
+            restored &= file.restore().is_ok();
+        }
+        for (key, before, value) in changes[..native_written].iter().rev() {
+            restored &= restore_native(*key, *before, value).is_ok();
+        }
+        if !restored { return Err(format!("{error}。登录状态有变化，请核对当前账号")); }
+        return Err(error);
     }
-    store["current_id"] = acc["id"].clone();
-    save_store(store)?;
     Ok(prev)
 }
 
@@ -879,15 +1119,35 @@ fn browse_ide_exe() -> Option<String> {
 
 // ============================ 视图 ========================================
 
+// Challenge links belong to one account and one query. Never add them to the
+// archive, its backup or the app log. A refresh can obtain a new link after exit.
+fn verification_links() -> MutexGuard<'static, HashMap<String, (i64, String)>> {
+    static LINKS: OnceLock<Mutex<HashMap<String, (i64, String)>>> = OnceLock::new();
+    LINKS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn verification_url(acc: &Value) -> Option<String> {
+    let quota = &acc["quota"];
+    if quota["http_status"] != 403 || quota["error_code"] != "VALIDATION_REQUIRED" {
+        return None;
+    }
+    if let Some(checked) = quota["checked_at_ms"].as_i64() {
+        let links = verification_links();
+        let (issued, url) = links.get(acc["id"].as_str()?)?;
+        return (*issued == checked).then(|| url.clone());
+    }
+    quota["validation_url"].as_str().and_then(cloud_code_error::google_validation_url)
+}
+
 fn account_view(acc: &Value, current_id: &str) -> Value {
     let q = acc.get("quota").cloned().unwrap_or(Value::Null);
-    let tier = q
-        .get("tier")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .or_else(|| acc.get("plan_type").and_then(|v| v.as_str()))
-        .unwrap_or("")
-        .to_string();
+    // Older official_cli snapshots copied the previous plan into "tier" even
+    // when the new report did not identify a subscription.
+    let tier = if q["source"] == "official_cli" {
+        q["reported_tier"].as_str()
+    } else {
+        q["tier"].as_str().filter(|s| !s.is_empty()).or_else(|| acc["plan_type"].as_str())
+    }.unwrap_or("");
     json!({
         "id": acc.get("id").cloned().unwrap_or(Value::Null),
         "label": acc.get("label").cloned().unwrap_or(Value::Null),
@@ -899,14 +1159,14 @@ fn account_view(acc: &Value, current_id: &str) -> Value {
         "quota_authorized": quota_profile_id(acc).is_some(),
         "quota": {
             "fetched_at": q.get("fetched_at").cloned().unwrap_or(Value::Null),
+            "checked_at_ms": q["checked_at_ms"],
+            "tier_checked_at_ms": q["tier_checked_at_ms"],
             "tier": tier,
+            "summary_kind": q["summary_kind"],
             "error": q.get("error").cloned().unwrap_or(json!("")),
             "error_code": q.get("error_code").and_then(Value::as_str).unwrap_or(""),
             "http_status": q.get("http_status").and_then(Value::as_u64),
-            "validation_url": if q["http_status"] == 403 && q["error_code"] == "VALIDATION_REQUIRED" {
-                q.get("validation_url").and_then(Value::as_str)
-                    .and_then(cloud_code_error::google_validation_url).unwrap_or_default()
-            } else { String::new() },
+            "validation_url": verification_url(acc).unwrap_or_default(),
             "groups": q.get("groups").cloned().unwrap_or(json!([])),
         },
     })
@@ -924,11 +1184,13 @@ fn state_view() -> Value {
         Ok(store) => store,
         Err(error) => return json!({"error": error}),
     };
-    let logins = [ide_current_creds(), read_live_creds()];
+    let native = ide_current_creds();
+    let readable = native.is_ok();
+    let logins = [native.ok().flatten(), read_live_creds()];
     let ide_em = logins[0].as_ref().and_then(login_email);
     let file_em = logins[1].as_ref().and_then(login_email);
-    let cur_email = ide_em.or(file_em);
-    let current_id = current_account_id(&store, &logins);
+    let cur_email = if readable { ide_em.or(file_em) } else { None };
+    let current_id = if readable { current_account_id(&store, &logins) } else { None };
     json!({
         "live_email": cur_email,
         "ide_email": ide_em,
@@ -1161,10 +1423,8 @@ fn same_refresh_token(account: &Value, login: &Value) -> bool {
 fn current_account_id<'a>(store: &'a Value, logins: &[Option<Value>]) -> Option<&'a str> {
     let accounts = store["accounts"].as_array()?;
     for login in logins.iter().flatten() {
-        if let Some(id) = accounts.iter().filter(|account| matching_login(account, login))
-            .find_map(|account| account["id"].as_str().filter(|id| !id.is_empty()))
-        {
-            return Some(id);
+        if let Some(index) = matching_quota_account(store, login) {
+            return accounts[index]["id"].as_str();
         }
         if login_email(login).is_some() {
             // 已知当前登录的身份，但该账号还未保存到账号库。
@@ -1208,12 +1468,12 @@ fn auto_cli_quota_thread() {
             last.elapsed() >= Duration::from_secs(minutes * 60));
         let inactive_due = inactive_quota_due(&prefs, now_ms());
         if active_due || inactive_due {
-            if let Ok(_refresh) = QUOTA_REFRESH_LOCK.try_lock() {
+            if let Ok(_batch) = BATCH_LOCK.try_lock() {
                 if let Ok((active, candidates, _)) = quota_refresh_targets() {
                     if active_due {
                         last_active = Some(Instant::now());
                         if let Some(id) = active.as_deref() {
-                            let _ = refresh_account_quota(id);
+                            let _ = refresh_account_quota(id, PlanCheck::Automatic, Instant::now());
                         }
                     }
                     let mut inactive = candidates.iter().filter(|id| Some(id.as_str()) != active.as_deref()).peekable();
@@ -1221,7 +1481,7 @@ fn auto_cli_quota_thread() {
                         && save_prefs_key_result(INACTIVE_QUOTA_LAST_ATTEMPT, json!(now_ms())).is_ok()
                     {
                         for id in inactive {
-                            let _ = refresh_account_quota(id);
+                            let _ = refresh_account_quota(id, PlanCheck::Automatic, Instant::now());
                         }
                     }
                 }
@@ -1268,9 +1528,9 @@ fn matching_quota_account(store: &Value, login: &Value) -> Option<usize> {
 fn shared_login_account(store: &Value) -> Option<(usize, u64)> {
     // Desktop and official CLI share the native sign-in. Resolve the card
     // locally without a legacy-file fallback or a token-based API request.
-    let (blob, revision) = keyring_read_entry()?;
-    let login = ide_creds_from_blob(&blob)?;
-    Some((matching_quota_account(store, &login)?, revision))
+    let entry = preferred_login(keyring_read_entry).ok()??;
+    let login = ide_creds_from_blob(&entry.blob)?;
+    Some((matching_quota_account(store, &login)?, entry.revision))
 }
 
 type QuotaResult<T> = Result<T, (u16, String)>;
@@ -1296,7 +1556,34 @@ fn quota_refresh_targets() -> QuotaResult<(Option<String>, Vec<String>, usize)> 
     Ok((active, candidates, skipped))
 }
 
-fn refresh_account_quota(id: &str) -> QuotaResult<Value> {
+#[derive(Clone, Copy, PartialEq)]
+enum PlanCheck { Automatic, Manual, Force }
+
+// A normal click shortly after a switch, add, auto check or batch shouldn't
+// cold-start the same CLI again. Force only joins an overlapping query.
+fn reuse_query(completed: Instant, started: Instant, mode: PlanCheck) -> bool {
+    completed >= started || (mode != PlanCheck::Force
+        && started.duration_since(completed) < Duration::from_secs(30))
+}
+
+fn recent_account_view(store: &Value, idx: usize) -> Option<Value> {
+    let account = &store["accounts"][idx];
+    let quota = &account["quota"];
+    if !quota_finished_after(quota, &Value::Null) { return None; }
+    let fetched = chrono::DateTime::parse_from_rfc3339(quota["fetched_at"].as_str()?).ok()?;
+    let now = now_ms();
+    if quota["groups"].as_array()?.iter().flat_map(|g| g["buckets"].as_array().into_iter().flatten())
+        .filter_map(|b| chrono::DateTime::parse_from_rfc3339(b["reset"].as_str()?).ok())
+        .any(|reset| reset > fetched && reset.timestamp_millis() <= now)
+    {
+        return None;
+    }
+    let mut view = account_view(account, store["current_id"].as_str().unwrap_or(""));
+    view["reused"] = json!(true);
+    Some(view)
+}
+
+fn refresh_account_quota(id: &str, plan: PlanCheck, started: Instant) -> QuotaResult<Value> {
     if STARTUP_CHECK_DIR.get().is_some() {
         return Err((409, "启动检查期间不查询额度".into()));
     }
@@ -1306,43 +1593,172 @@ fn refresh_account_quota(id: &str) -> QuotaResult<Value> {
         let idx = find_idx(&store, id).ok_or((404, "账号不存在".into()))?;
         quota_profile_id(&store["accounts"][idx])
     };
-    if let Some(profile) = profile {
-        return refresh_profile_quota(id, profile);
-    }
-    refresh_shared_quota(id)
+    let account = if let Some(profile) = profile {
+        let activity = profile_activity(profile);
+        let mut state = activity.lock().unwrap_or_else(|e| e.into_inner());
+        // A switch, automatic refresh or another card request may already have
+        // completed this exact query while we were waiting.
+        let cached = if state.verified.as_ref().is_some_and(|check|
+            reuse_query(check.time, started, plan) && check.matches(id, profile))
+        {
+            let _guard = lock_store();
+            let store = checked_store().map_err(|error| (500, error))?;
+            let idx = verified_profile_index(&store, id, profile)?;
+            recent_account_view(&store, idx)
+        } else { None };
+        match cached {
+            Some(view) => view,
+            None => refresh_profile_quota(id, profile, &mut state)?,
+        }
+    } else {
+        refresh_shared_quota(id, plan, started)?
+    };
+    queue_plan_refresh(&account, plan);
+    Ok(account)
 }
 
-fn refresh_profile_quota(id: &str, profile: uuid::Uuid) -> QuotaResult<Value> {
-    let verify_account = |store: &Value| -> QuotaResult<usize> {
-        let mut accounts = store["accounts"].as_array().unwrap().iter().enumerate()
-            .filter(|(_, account)| quota_profile_id(account) == Some(profile));
-        let (idx, account) = accounts.next().ok_or((409, "账号授权已改变，请重试".into()))?;
-        if accounts.next().is_some() || account["id"].as_str() != Some(id)
-            || !account_profile_matches(account, profile)
-        {
-            return Err((409, "独立登录与此账号不匹配，请从账号菜单重新授权额度查询".into()));
-        }
-        Ok(idx)
+fn plan_refresh_due(quota: &Value, mode: PlanCheck, now: i64) -> bool {
+    if quota["error"].as_str().is_some_and(|message| !message.is_empty()) {
+        return false;
+    }
+    let Some(last) = quota["tier_checked_at_ms"].as_i64() else { return true };
+    let has_tier = quota["tier"].as_str().is_some_and(|s| !s.is_empty());
+    let hours = if has_tier { 24 } else { 1 };
+    mode == PlanCheck::Force || last > now || now.saturating_sub(last) >= hours * 3_600_000
+}
+
+fn queue_plan_refresh(account: &Value, mode: PlanCheck) {
+    use std::sync::mpsc;
+    static QUEUE: OnceLock<mpsc::Sender<(String, i64)>> = OnceLock::new();
+    let quota = &account["quota"];
+    if !plan_refresh_due(quota, mode, now_ms()) { return; }
+    let (Some(id), Some(checked)) = (account["id"].as_str(), quota["checked_at_ms"].as_i64()) else { return };
+    let queue = QUEUE.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<(String, i64)>();
+        std::thread::spawn(move || {
+            for (id, checked) in rx {
+                while let Some(PlanResult::Preempted) = refresh_plan(&id, checked) {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            }
+        });
+        tx
+    });
+    let _ = queue.send((id.to_owned(), checked));
+}
+
+enum PlanResult { Updated, Preempted }
+
+fn refresh_plan(id: &str, requested: i64) -> Option<PlanResult> {
+    let (profile, email) = {
+        let _guard = lock_store();
+        let store = checked_store().ok()?;
+        let account = &store["accounts"][find_idx(&store, id)?];
+        (quota_profile_id(account), login_email(account)?.to_owned())
+    };
+    // Release the login promptly if a switch needs this same profile or
+    // the shared desktop login. Resume the check after the switch.
+    let yield_to_switch = || SWITCH_TARGET.lock().unwrap_or_else(|e| e.into_inner())
+        .as_deref().is_some_and(|target| profile.is_none() || target == id);
+    if yield_to_switch() { return Some(PlanResult::Preempted); }
+    let activity = profile.map(profile_activity);
+    let _profile = activity.as_ref().map(|lock| lock.lock().unwrap_or_else(|e| e.into_inner()));
+    let checked = {
+        let _guard = lock_store();
+        let store = checked_store().ok()?;
+        let quota = &store["accounts"][find_idx(&store, id)?]["quota"];
+        if quota["tier_checked_at_ms"].as_i64().is_some_and(|last| last >= requested)
+            || !plan_refresh_due(quota, PlanCheck::Force, now_ms()) { return None; }
+        quota["checked_at_ms"].as_i64()?
+    };
+    let _login = if profile.is_none() {
+        Some(CLI_LOGIN_LOCK.lock().unwrap_or_else(|e| e.into_inner()))
+    } else { None };
+    let matches = |store: &Value| -> Option<usize> {
+        let idx = find_idx(store, id)?;
+        let account = &store["accounts"][idx];
+        if account["quota"]["checked_at_ms"] != checked || quota_profile_id(account) != profile
+            || login_email(account)? != email { return None; }
+        let valid = match profile {
+            Some(profile) => account_profile_matches(account, profile),
+            None => shared_login_account(store)?.0 == idx,
+        };
+        valid.then_some(idx)
     };
     {
         let _guard = lock_store();
-        let store = checked_store().map_err(|error| (500, error))?;
-        verify_account(&store)?;
+        matches(&checked_store().ok()?)?;
     }
-    let groups = official_quota::query_profile(&quota_profile_path(profile)).map_err(|error| (502, error))?;
+    let directory = profile.map(quota_profile_path).unwrap_or_else(home);
+    let mut interrupted = false;
+    let tier = official_quota::query_plan(&directory, profile.is_some(), &email, || {
+        interrupted = yield_to_switch();
+        interrupted
+    });
+    if interrupted { return Some(PlanResult::Preempted); }
     let _guard = lock_store();
-    let mut store = checked_store().map_err(|error| (500, error))?;
-    let idx = verify_account(&store)?;
-    save_account_quota(&mut store, idx, groups)
+    let mut store = checked_store().ok()?;
+    let idx = matches(&store)?;
+    let quota = &mut store["accounts"][idx]["quota"];
+    let now = now_ms();
+    quota["reported_tier"] = json!(tier);
+    quota["tier_checked_at_ms"] = json!(now);
+    quota["checked_at_ms"] = json!(now);
+    save_store(&store).ok()?;
+    publish_quota(&store, idx);
+    Some(PlanResult::Updated)
 }
 
-fn refresh_shared_quota(id: &str) -> QuotaResult<Value> {
+fn verified_profile_index(store: &Value, id: &str, profile: uuid::Uuid) -> QuotaResult<usize> {
+    let mut accounts = store["accounts"].as_array().unwrap().iter().enumerate()
+        .filter(|(_, account)| quota_profile_id(account) == Some(profile));
+    let (idx, account) = accounts.next().ok_or((409, "账号授权已改变，请重试".into()))?;
+    if accounts.next().is_some() || account["id"].as_str() != Some(id)
+        || !account_profile_matches(account, profile)
+    {
+        return Err((409, "独立登录与此账号不匹配，请从账号菜单重新授权额度查询".into()));
+    }
+    Ok(idx)
+}
+
+fn refresh_profile_quota(id: &str, profile: uuid::Uuid, activity: &mut ProfileActivity) -> QuotaResult<Value> {
+    activity.verified = None;
+    {
+        let _guard = lock_store();
+        let store = checked_store().map_err(|error| (500, error))?;
+        verified_profile_index(&store, id, profile)?;
+    }
+    let usage = official_quota::query_profile(&quota_profile_path(profile)).map_err(|error| (502, error))?;
+    let _guard = lock_store();
+    let mut store = checked_store().map_err(|error| (500, error))?;
+    let idx = verified_profile_index(&store, id, profile)?;
+    let view = save_account_quota(&mut store, idx, usage)?;
+    record_login_check(activity, profile, &view);
+    Ok(view)
+}
+
+fn refresh_batch(ids: &[String]) -> Vec<QuotaResult<Value>> {
+    let started = Instant::now();
+    let pending = Mutex::new(ids.iter());
+    let results = Mutex::new(Vec::with_capacity(ids.len()));
+    std::thread::scope(|scope| {
+        for _ in 0..ids.len().min(3) {
+            scope.spawn(|| loop {
+                let Some(id) = pending.lock().unwrap().next() else { break };
+                let result = refresh_account_quota(id, PlanCheck::Manual, started);
+                results.lock().unwrap().push(result);
+            });
+        }
+    });
+    results.into_inner().unwrap()
+}
+
+fn refresh_shared_quota(id: &str, mode: PlanCheck, started: Instant) -> QuotaResult<Value> {
+    static LAST: Mutex<Option<(String, u64, Instant)>> = Mutex::new(None);
     if std::env::var("AGY_ADC_AUTH").is_ok_and(|value| value.eq_ignore_ascii_case("true")) {
         return Err((409, "官方 CLI 使用 Google Cloud 登录配置，无法匹配账号库中的登录".into()));
     }
-    let Ok(_login) = CLI_LOGIN_LOCK.try_lock() else {
-        return Err((409, "正在刷新额度或切换账号，请稍后重试".into()));
-    };
+    let _login = CLI_LOGIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let login_revision = {
         let _guard = lock_store();
         let store = checked_store().map_err(|error| (500, error))?;
@@ -1351,33 +1767,99 @@ fn refresh_shared_quota(id: &str) -> QuotaResult<Value> {
         }
         let (idx, revision) = shared_login_account(&store)
             .ok_or((409, "请从账号更多菜单授权额度查询".into()))?;
-        if store["accounts"][idx]["id"].as_str() != Some(id) {
+        if store["accounts"][idx]["id"].as_str() != Some(id) || quota_profile_id(&store["accounts"][idx]).is_some() {
             return Err((409, "请从账号更多菜单授权额度查询".into()));
         }
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.as_ref().is_some_and(|(account, rev, time)|
+            account == id && *rev == revision && reuse_query(*time, started, mode))
+        {
+            if let Some(view) = recent_account_view(&store, idx) { return Ok(view); }
+        }
+        *last = None;
         revision
     };
-    let groups = official_quota::query(&home()).map_err(|error| (502, error))?;
+    let usage = official_quota::query(&home()).map_err(|error| (502, error))?;
 
     let _guard = lock_store();
     let mut store = checked_store().map_err(|error| (500, error))?;
     let (idx, _) = shared_login_account(&store)
         .filter(|(idx, revision)| *revision == login_revision
-            && store["accounts"][*idx]["id"].as_str() == Some(id))
+            && store["accounts"][*idx]["id"].as_str() == Some(id)
+            && quota_profile_id(&store["accounts"][*idx]).is_none())
         .ok_or((409, "查询期间登录信息已更新，请重试".into()))?;
-    save_account_quota(&mut store, idx, groups)
+    let view = save_account_quota(&mut store, idx, usage)?;
+    if view["quota"]["error"] == "" {
+        *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some((id.to_owned(), login_revision, Instant::now()));
+    }
+    Ok(view)
 }
 
-fn save_account_quota(store: &mut Value, idx: usize, groups: Vec<Value>) -> QuotaResult<Value> {
-    let account = &mut store["accounts"][idx];
-    account["quota"] = json!({
-        "tier": account["quota"]["tier"],
-        "fetched_at": now_iso(),
-        "groups": groups,
-        "source": "official_cli",
+fn quota_snapshot(previous: &Value, usage: Usage, checked: i64) -> (Value, Option<String>) {
+    let mut quota = json!({
+        "checked_at_ms": checked, "source": "official_cli",
+        "reported_tier": previous["reported_tier"], "tier_checked_at_ms": previous["tier_checked_at_ms"],
     });
+    let (groups, tier) = match usage {
+        Usage::Report { groups, tier } => (groups, tier),
+        Usage::Summary { kind, tier } => {
+            quota["summary_kind"] = json!(kind);
+            (Vec::new(), tier)
+        }
+        Usage::RetryRequired(error) => {
+            quota["fetched_at"] = previous["fetched_at"].clone();
+            quota["groups"] = previous.get("groups").cloned().unwrap_or(json!([]));
+            quota["error"] = json!(error);
+            quota["error_code"] = json!("QUOTA_RETRY_REQUIRED");
+            return (quota, None);
+        }
+        Usage::VerificationRequired(challenge) => {
+            quota["fetched_at"] = previous["fetched_at"].clone();
+            quota["groups"] = previous.get("groups").cloned().unwrap_or(json!([]));
+            quota["error"] = json!("Google 要求验证此账号");
+            quota["error_code"] = json!("VALIDATION_REQUIRED");
+            quota["http_status"] = json!(403);
+            return (quota, challenge.url);
+        }
+    };
+    // Switching report formats can mean the subscription has changed.
+    if quota["summary_kind"] != previous["summary_kind"] {
+        quota["reported_tier"] = Value::Null;
+        quota["tier_checked_at_ms"] = Value::Null;
+    }
+    if let Some(tier) = tier {
+        quota["reported_tier"] = json!(tier);
+        quota["tier_checked_at_ms"] = json!(checked);
+    }
+    quota["fetched_at"] = json!(now_iso());
+    quota["groups"] = json!(groups);
+    (quota, None)
+}
+
+fn save_account_quota(store: &mut Value, idx: usize, usage: Usage) -> QuotaResult<Value> {
+    let checked = now_ms();
+    let id = store["accounts"][idx]["id"].as_str().ok_or((500, "缺少账号 ID".into()))?.to_owned();
+    let (quota, link) = quota_snapshot(&store["accounts"][idx]["quota"], usage, checked);
+    store["accounts"][idx]["quota"] = quota;
     save_store(store).map_err(|error| (500, error))?;
+    if let Some(url) = link {
+        verification_links().insert(id, (checked, url));
+    } else {
+        verification_links().remove(&id);
+    }
+    Ok(publish_quota(store, idx))
+}
+
+fn publish_quota(store: &Value, idx: usize) -> Value {
     let current = store["current_id"].as_str().unwrap_or("");
-    Ok(account_view(&store["accounts"][idx], current))
+    let view = account_view(&store["accounts"][idx], current);
+    if let Some(app) = APP_HANDLE.get() {
+        let _ = app.emit_to("main", "agy-quota-updated", json!({
+            "id": view["id"],
+            "quota": view["quota"],
+        }));
+    }
+    view
 }
 
 fn quota_finished_after(quota: &Value, last_seen: &Value) -> bool {
@@ -1391,18 +1873,9 @@ fn quota_finished_after(quota: &Value, last_seen: &Value) -> bool {
         .is_some_and(|previous| fetched > previous)
 }
 
-fn cached_quota_after(id: &str, last_seen: &Value) -> QuotaResult<Option<Value>> {
-    let _guard = lock_store();
-    let store = checked_store().map_err(|error| (500, error))?;
-    let idx = find_idx(&store, id).ok_or((404, "账号不存在".into()))?;
-    let account = &store["accounts"][idx];
-    let current = store["current_id"].as_str().unwrap_or("");
-    Ok(quota_finished_after(&account["quota"], last_seen).then(|| account_view(account, current)))
-}
-
 enum QuotaAuthorization {
     Pending(Arc<AtomicBool>),
-    Authorized,
+    Authorized(String),
     Failed(String),
 }
 
@@ -1411,31 +1884,73 @@ fn quota_authorizations() -> &'static Mutex<HashMap<String, QuotaAuthorization>>
     AUTHORIZATIONS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn bind_quota_profile(id: &str, profile: uuid::Uuid, groups: Vec<Value>) -> Result<Option<uuid::Uuid>, String> {
-    let _guard = lock_store();
-    let mut store = checked_store()?;
-    let idx = find_idx(&store, id).ok_or("授权对应的账号存档已经删除")?;
-    let account = &mut store["accounts"][idx];
-    if !account_profile_matches(account, profile) {
-        return Err("授权登录与此存档邮箱不一致或无法确认，请重新授权并选择对应账号".into());
+// Called with the store locked. A new login may target an existing card, but
+// conflicting emails or credentials must never merge two archives.
+fn official_login_index(store: &mut Value, creds: Value) -> Result<usize, String> {
+    let email = login_email(&creds).ok_or("无法确认官方登录邮箱")?;
+    if !email.contains('@') || email.chars().any(char::is_whitespace) {
+        return Err("官方登录邮箱无效".into());
     }
-    let previous = quota_profile_id(account);
-    account["quota_profile"] = json!(profile.simple().to_string());
-    save_account_quota(&mut store, idx, groups).map_err(|(_, error)| error)?;
-    let _ = std::fs::remove_file(quota_profile_path(profile).join(PENDING_QUOTA_PROFILE));
-    // An old profile is removable only once no archive references it.
-    Ok(previous.filter(|old| !store["accounts"].as_array().unwrap().iter()
-        .any(|account| quota_profile_id(account) == Some(*old))))
+    let accounts = store["accounts"].as_array().ok_or("账号库无效")?;
+    if accounts.iter().any(|a| matching_login(a, &creds))
+        && matching_quota_account(store, &creds).is_none()
+    {
+        return Err("账号库已有冲突的身份记录，已停止添加".into());
+    }
+    let id = reconcile_snapshot_account(store, creds, None).ok_or("无法核对账号身份")?;
+    find_idx(store, id.as_str().ok_or("账号 ID 无效")?).ok_or_else(|| "无法添加账号".into())
 }
 
-fn authorize_quota_account(id: &str) -> QuotaResult<Value> {
+fn bind_quota_profile(target: Option<&str>, email: &str, profile: uuid::Uuid, usage: Usage,
+                      activity: &mut ProfileActivity) -> Result<(String, Option<uuid::Uuid>), String> {
+    let _guard = lock_store();
+    let mut store = checked_store()?;
+    let idx = if let Some(id) = target {
+        find_idx(&store, id).ok_or("授权对应的账号存档已经删除")?
+    } else {
+        let raw = official_quota::login_for_switch(&quota_profile_path(profile), email)?;
+        let creds = ide_creds_from_blob(&raw).ok_or("官方登录身份不一致，请重新登录")?;
+        official_login_index(&mut store, creds)?
+    };
+    let account = &mut store["accounts"][idx];
+    if !login_email(account).is_some_and(|e| e.eq_ignore_ascii_case(email))
+        || !account_profile_matches(account, profile) {
+        return Err("授权登录与此存档邮箱不一致或无法确认，请重新授权并选择对应账号".into());
+    }
+    let id = account["id"].as_str().ok_or("账号 ID 无效")?.to_owned();
+    let previous = quota_profile_id(account);
+    if let Usage::RetryRequired(error) = &usage {
+        // A failed replacement must not displace a previously working login.
+        if previous.is_some() { return Err(format!("{error}，已保留原有授权")); }
+        if target.is_some() {
+            let raw = official_quota::login_for_switch(&quota_profile_path(profile), email)?;
+            ide_creds_from_blob(&raw).ok_or("官方登录身份不一致，请重新登录")?;
+        }
+    }
+    // Refresh must use the same verified login that received the challenge,
+    // including when the user just replaced an expired login.
+    account["quota_profile"] = json!(profile.simple().to_string());
+    let view = save_account_quota(&mut store, idx, usage).map_err(|(_, error)| error)?;
+    record_login_check(activity, profile, &view);
+    queue_plan_refresh(&view, PlanCheck::Manual);
+    let _ = std::fs::remove_file(quota_profile_path(profile).join(PENDING_QUOTA_PROFILE));
+    // An old profile is removable only once no archive references it.
+    Ok((id, previous.filter(|old| !store["accounts"].as_array().unwrap().iter()
+        .any(|account| quota_profile_id(account) == Some(*old)))))
+}
+
+fn authorize_quota_account(target: Option<&str>) -> QuotaResult<Value> {
     if STARTUP_CHECK_DIR.get().is_some() {
         return Err((409, "启动检查期间不打开授权窗口".into()));
     }
     let store = checked_store().map_err(|error| (500, error))?;
-    let idx = find_idx(&store, id).ok_or((404, "账号不存在".into()))?;
-    let account_email = login_email(&store["accounts"][idx]).map(str::to_owned)
-        .ok_or((409, "账号存档缺少邮箱，暂时无法核对授权身份".into()))?;
+    let account_email = if let Some(id) = target {
+        let idx = find_idx(&store, id).ok_or((404, "账号不存在".into()))?;
+        Some(login_email(&store["accounts"][idx]).map(str::to_owned)
+            .ok_or((409, "账号存档缺少邮箱，暂时无法核对授权身份".into()))?)
+    } else { None };
+    let request_id = target.map(str::to_owned).unwrap_or_else(|| format!("add-{}", uuid::Uuid::new_v4()));
+    let id = request_id.as_str();
 
     let mut authorizations = quota_authorizations().lock().unwrap_or_else(|e| e.into_inner());
     if matches!(authorizations.get(id), Some(QuotaAuthorization::Pending(_))) {
@@ -1443,6 +1958,9 @@ fn authorize_quota_account(id: &str) -> QuotaResult<Value> {
     }
     if authorizations.values().any(|status| matches!(status, QuotaAuthorization::Pending(_))) {
         return Err((409, "请先完成正在进行的账号授权".into()));
+    }
+    if target.is_none() {
+        authorizations.retain(|key, _| !key.starts_with("add-"));
     }
     let profile = uuid::Uuid::new_v4();
     let profile_path = quota_profile_path(profile);
@@ -1457,24 +1975,25 @@ fn authorize_quota_account(id: &str) -> QuotaResult<Value> {
     let account_id = id.to_owned();
     if std::thread::Builder::new().name("quota-authorization".into()).spawn(move || {
         let status = match official_quota::authorize_profile(&profile_path, &cancelled).and_then(|()| {
-            let _refresh = QUOTA_REFRESH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let activity = profile_activity(profile);
+            let mut state = activity.lock().unwrap_or_else(|e| e.into_inner());
             if cancelled.load(Ordering::Relaxed) {
                 return Err("账号授权已取消".into());
             }
-            if !official_quota::profile_email(&profile_path)
-                .is_some_and(|email| email.eq_ignore_ascii_case(&account_email))
-            {
+            let email = official_quota::profile_email(&profile_path).ok_or("无法核对官方登录邮箱")?;
+            if account_email.as_ref().is_some_and(|expected| !email.eq_ignore_ascii_case(expected)) {
                 return Err("授权登录与此存档邮箱不一致或无法确认，请重新授权并选择对应账号".into());
             }
-            let groups = official_quota::query_profile(&profile_path)?;
-            bind_quota_profile(&account_id, profile, groups)
+            let usage = official_quota::query_profile(&profile_path).unwrap_or_else(Usage::RetryRequired);
+            bind_quota_profile(account_email.as_ref().map(|_| account_id.as_str()), &email, profile, usage, &mut state)
         })
         {
-            Ok(previous) => {
+            Ok((bound_id, previous)) => {
                 if let Some(old) = previous {
                     retire_quota_profile(old);
                 }
-                QuotaAuthorization::Authorized
+                if account_email.is_none() { refresh_tray(); }
+                QuotaAuthorization::Authorized(bound_id)
             }
             Err(error) => {
                 remove_quota_profile(profile);
@@ -1487,7 +2006,7 @@ fn authorize_quota_account(id: &str) -> QuotaResult<Value> {
         remove_quota_profile(profile);
         return Err((500, "无法启动账号授权，请重试".into()));
     }
-    Ok(json!({"status": "pending"}))
+    Ok(json!({"status": "pending", "request_id": id}))
 }
 
 fn quota_authorization_status(id: &str) -> QuotaResult<Value> {
@@ -1495,11 +2014,17 @@ fn quota_authorization_status(id: &str) -> QuotaResult<Value> {
     match authorizations.get(id) {
         Some(QuotaAuthorization::Pending(_)) => Ok(json!({"status": "pending"})),
         Some(QuotaAuthorization::Failed(error)) => Err((409, error.clone())),
-        Some(QuotaAuthorization::Authorized) => {
+        Some(QuotaAuthorization::Authorized(bound_id)) => {
             let store = checked_store().map_err(|error| (500, error))?;
-            let idx = find_idx(&store, id).ok_or((404, "账号不存在".into()))?;
+            let idx = find_idx(&store, bound_id).ok_or((404, "账号不存在".into()))?;
             let current = store["current_id"].as_str().unwrap_or("");
-            Ok(json!({"status": "authorized", "account": account_view(&store["accounts"][idx], current)}))
+            let account = account_view(&store["accounts"][idx], current);
+            let status = if account["quota"]["error_code"] == "VALIDATION_REQUIRED" {
+                "verification_required"
+            } else {
+                "authorized"
+            };
+            Ok(json!({"status": status, "account": account}))
         }
         None => Err((404, "未找到正在进行的账号授权".into())),
     }
@@ -1548,7 +2073,10 @@ fn route(method: &Method, path: &str, body: &Value) -> (u16, String) {
             let guard = lock_store();
             let mut store = match checked_store() { Ok(store) => store, Err(error) => return err_resp(500, &error) };
             // 优先收编 IDE 正在使用的账号（keyring 正源），无则退回 CLI 文件层
-            let creds = ide_current_creds().or_else(read_live_creds);
+            let creds = match ide_current_creds() {
+                Ok(native) => native.or_else(read_live_creds),
+                Err(error) => return err_resp(409, &error),
+            };
             let Some(creds) = creds else {
                 return err_resp(400, "未找到当前登录凭据（IDE 未登录且无 CLI 凭据文件）");
             };
@@ -1620,6 +2148,7 @@ fn route(method: &Method, path: &str, body: &Value) -> (u16, String) {
                 store["current_id"] = Value::Null;
             }
             if let Err(error) = save_store(&store) { return err_resp(500, &error); }
+            verification_links().remove(id);
             drop(guard);
             if let Some(QuotaAuthorization::Pending(cancelled)) = quota_authorizations()
                 .lock().unwrap_or_else(|e| e.into_inner()).get(id)
@@ -1723,35 +2252,28 @@ fn route(method: &Method, path: &str, body: &Value) -> (u16, String) {
             let Some(id) = body["id"].as_str().filter(|id| !id.is_empty()) else {
                 return err_resp(400, "缺少账号 ID");
             };
-            let refresh = QUOTA_REFRESH_LOCK.try_lock();
-            if let Some(last_seen) = body.get("after") {
-                match cached_quota_after(id, last_seen) {
-                    Ok(Some(account)) => return json_resp(200, &account),
-                    Ok(None) => {},
-                    Err((status, error)) => return err_resp(status, &error),
-                }
-            }
-            let Ok(_refresh) = refresh else {
-                return quota_busy_response();
-            };
-            match refresh_account_quota(id) {
+            let started = Instant::now();
+            let plan = if body["force_plan"] == true { PlanCheck::Force } else { PlanCheck::Manual };
+            match refresh_account_quota(id, plan, started) {
                 Ok(account) => json_resp(200, &account),
                 Err((status, error)) => err_resp(status, &error),
             }
         }
         (Method::Post, "/api/quota/authorize" | "/api/quota/auth_status") => {
-            let Some(id) = body["id"].as_str().filter(|id| !id.is_empty()) else {
-                return err_resp(400, "缺少账号 ID");
+            let id = body["id"].as_str().filter(|id| !id.is_empty());
+            let result = match (path, id, body["add"] == true) {
+                ("/api/quota/authorize", None, true) if body.get("id").is_none() => authorize_quota_account(None),
+                ("/api/quota/authorize", Some(id), false) => authorize_quota_account(Some(id)),
+                ("/api/quota/auth_status", Some(id), false) => quota_authorization_status(id),
+                _ => return err_resp(400, "请指定唯一的账号或添加操作"),
             };
-            let result = if path == "/api/quota/authorize" { authorize_quota_account(id) }
-                else { quota_authorization_status(id) };
             match result {
                 Ok(status) => json_resp(200, &status),
                 Err((status, error)) => err_resp(status, &error),
             }
         }
         (Method::Post, "/api/refresh_all") => {
-            let Ok(_refresh) = QUOTA_REFRESH_LOCK.try_lock() else {
+            let Ok(_batch) = BATCH_LOCK.try_lock() else {
                 return quota_busy_response();
             };
             let (active, mut ids, skipped) = match quota_refresh_targets() {
@@ -1761,21 +2283,26 @@ fn route(method: &Method, path: &str, body: &Value) -> (u16, String) {
             ids.sort_by_key(|id| Some(id.as_str()) != active.as_deref());
             let mut accounts = Vec::new();
             let mut failed = 0;
-            for id in ids {
-                let reuse = body.get("after").and_then(|after| after.get(&id))
-                    .map_or(Ok(None), |last_seen| cached_quota_after(&id, last_seen));
-                let result = reuse.and_then(|account| match account {
-                    Some(account) => Ok(account),
-                    None => refresh_account_quota(&id),
-                });
+            let mut updated = 0;
+            let mut reused = 0;
+            for result in refresh_batch(&ids) {
                 match result {
-                    Ok(account) => accounts.push(account),
+                    Ok(account) => {
+                        if account["quota"]["error_code"] == "VALIDATION_REQUIRED" {
+                            failed += 1;
+                        } else if account["reused"] == true {
+                            reused += 1;
+                        } else {
+                            updated += 1;
+                        }
+                        accounts.push(account);
+                    }
                     Err(_) => failed += 1,
                 }
             }
             json_resp(200, &json!({
                 "accounts": accounts,
-                "quota_refresh": {"updated_count": accounts.len(), "skipped_count": skipped, "failed_count": failed},
+                "quota_refresh": {"updated_count": updated, "reused_count": reused, "skipped_count": skipped, "failed_count": failed},
             }))
         }
         (Method::Post, "/api/oauth_start") => match oauth_start() {
@@ -1809,12 +2336,21 @@ fn handle_request(mut req: tiny_http::Request) {
     let method = req.method().clone();
     let url = req.url().to_string();
     let path = url.split('?').next().unwrap_or("").to_string();
-    if method == Method::Post && matches!(path.as_str(), "/api/quota/authorize" | "/api/quota/auth_status") {
+    let local = format!("127.0.0.1:{}", INSTANCE_INFO.get().expect("server is initialized").port);
+    let origin = format!("http://{local}");
+    let headers = req.headers();
+    if !headers.iter().any(|h| h.field.equiv("Host") && h.value.as_str() == local)
+        || headers.iter().any(|h| h.field.equiv("Origin") && h.value.as_str() != origin)
+    {
+        let _ = req.respond(Response::from_string("Invalid local origin").with_status_code(403));
+        return;
+    }
+    if method == Method::Post && path != "/api/show" {
         let headers = req.headers();
         let json = headers.iter().any(|header| header.field.equiv("Content-Type")
             && header.value.as_str().split(';').next().is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json")));
         if !json {
-            let _ = req.respond(Response::from_string(r#"{"error":"请通过账号菜单打开授权"}"#)
+            let _ = req.respond(Response::from_string(r#"{"error":"请求需要 JSON 格式"}"#)
                 .with_status_code(415).with_header(Header::from_bytes("Content-Type", "application/json; charset=utf-8").unwrap()));
             return;
         }
@@ -1893,7 +2429,11 @@ fn bootstrap_first_account() {
     let mut ide_id: Option<Value> = None;
     let mut dirty = false;
     // Resolve identity before adding; an expired keyring can outlive a new OAuth login.
-    if let Some(creds) = ide_current_creds() {
+    let native = match ide_current_creds() {
+        Ok(native) => native,
+        Err(error) => { app_log(&error); return; }
+    };
+    if let Some(creds) = native {
         let before = store.clone();
         ide_id = reconcile_snapshot_account(&mut store, creds, None);
         dirty |= store != before;
@@ -1906,8 +2446,8 @@ fn bootstrap_first_account() {
             dirty |= store != before;
         }
     }
-    // 空库或首次对齐 IDE 账号时，把当前账号指向 IDE 登录
-    if empty || (ide_id.is_some() && store["current_id"].is_null()) {
+    // An older switcher may have selected a different account in the legacy slot.
+    if empty || (ide_id.is_some() && ide_id.as_ref() != Some(&store["current_id"])) {
         let target = ide_id.or_else(|| {
             store["accounts"]
                 .as_array()
@@ -1940,6 +2480,10 @@ fn is_agy_server(port: u16) -> bool {
 }
 
 fn main() {
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--report-plan") {
+        official_quota::report_plan();
+        return;
+    }
     // 自动核验使用全新数据目录；窗口创建前禁用可见性、焦点和桌面输入。
     let args = std::env::args().collect::<Vec<_>>();
     let startup_check = args.get(1).is_some_and(|arg| arg == "--startup-check");
@@ -2163,6 +2707,50 @@ mod archived_quota_tests {
     use super::*;
 
     #[test]
+    fn official_add_resolves_a_unique_card_and_does_not_switch_accounts() {
+        let mut store = json!({"current_id":"old","accounts":[
+            {"id":"old","email":"old@example.invalid","creds":{"refresh_token":"old"}}
+        ]});
+        let login = json!({"email":"new@example.invalid","refresh_token":"new","access_token":"fixture"});
+        assert_eq!(official_login_index(&mut store, login.clone()).unwrap(), 1);
+        store["accounts"][1]["label"] = json!("keep");
+        let id = store["accounts"][1]["id"].clone();
+        let mut renewed = login.clone();
+        renewed["email"] = json!("NEW@example.invalid");
+        renewed["refresh_token"] = json!("renewed");
+        assert_eq!(official_login_index(&mut store, renewed).unwrap(), 1);
+        assert_eq!(store["accounts"][1]["label"], "keep");
+        assert_eq!(store["accounts"][1]["id"], id);
+        assert_eq!(store["accounts"].as_array().unwrap().len(), 2);
+        assert_eq!(store["current_id"], "old");
+        let before = store.clone();
+        let mut conflict = login;
+        conflict["refresh_token"] = json!("old");
+        assert!(official_login_index(&mut store, conflict).is_err());
+        assert!(official_login_index(&mut store, json!({"email":"missing"})).is_err());
+        assert_eq!(store, before);
+    }
+
+    #[test]
+    fn coalesces_recent_checks_but_not_force_or_expired_results() {
+        let now = Instant::now();
+        let earlier = now - Duration::from_secs(29);
+        assert!(reuse_query(earlier, now, PlanCheck::Manual));
+        assert!(reuse_query(earlier, now, PlanCheck::Automatic));
+        assert!(!reuse_query(earlier, now, PlanCheck::Force));
+        assert!(reuse_query(now, earlier, PlanCheck::Force));
+        assert!(!reuse_query(now - Duration::from_secs(30), now, PlanCheck::Manual));
+        let mut store = json!({"accounts":[{"id":"same","quota":{"source":"official_cli",
+            "fetched_at":"2020-01-01T00:00:00Z","groups":[],"summary_kind":"team"}}]});
+        assert_eq!(recent_account_view(&store, 0).unwrap()["reused"], true);
+        store["accounts"][0]["quota"]["groups"] = json!([{"buckets":[{"reset":"2020-01-02T00:00:00Z"}]}]);
+        assert!(recent_account_view(&store, 0).is_none());
+        store["accounts"][0]["quota"]["groups"] = json!([]);
+        store["accounts"][0]["quota"]["error"] = json!("verify");
+        assert!(recent_account_view(&store, 0).is_none());
+    }
+
+    #[test]
     fn only_a_new_successful_official_snapshot_can_satisfy_a_waiting_refresh() {
         let mut quota = json!({"source": "official_cli", "fetched_at": "2026-12-11T18:48:08+08:00"});
         assert!(quota_finished_after(&quota, &json!("2026-12-11T10:46:29Z")));
@@ -2212,6 +2800,114 @@ mod archived_quota_tests {
     }
 
     #[test]
+    fn verification_preserves_last_sync_and_scopes_links_to_one_account_and_check() {
+        let previous = json!({"tier": "Pro", "fetched_at": "2026-12-11T12:00:00Z", "groups": ["cached"]});
+        let url = "https://accounts.google.com/verify?fixture=1";
+        let challenge = cloud_code_error::Verification { url: Some(url.to_owned()) };
+        let (quota, link) = quota_snapshot(&previous, Usage::VerificationRequired(challenge), 42);
+        assert_eq!(quota["groups"], previous["groups"]);
+        assert_eq!(quota["fetched_at"], previous["fetched_at"]);
+        assert!(!quota.to_string().contains(url));
+        assert!(!quota_finished_after(&quota, &Value::Null));
+        let mut account = json!({"id": "verify-only", "quota": quota});
+        verification_links().insert("verify-only".into(), (42, link.unwrap()));
+        assert_eq!(account_view(&account, "")["quota"]["validation_url"], url);
+        account["id"] = json!("different");
+        assert!(verification_url(&account).is_none());
+        account["id"] = json!("verify-only");
+        account["quota"]["checked_at_ms"] = json!(43);
+        assert!(verification_url(&account).is_none());
+        let report = Usage::Report { groups: vec![json!("fresh")], tier: None };
+        let (restored, link) = quota_snapshot(&quota, report, 44);
+        assert!(link.is_none());
+        assert!(restored["error_code"].is_null());
+        assert_eq!(restored["groups"], json!(["fresh"]));
+        assert!(quota_finished_after(&restored, &Value::Null));
+        verification_links().remove("verify-only");
+    }
+
+    #[test]
+    fn first_query_failure_is_not_a_verified_or_cached_login() {
+        let (quota, link) = quota_snapshot(&Value::Null, Usage::RetryRequired("timeout".into()), 500);
+        assert!(link.is_none());
+        assert!(!quota_finished_after(&quota, &Value::Null));
+        assert!(quota["fetched_at"].is_null());
+        assert_eq!(quota["error_code"], "QUOTA_RETRY_REQUIRED");
+        assert!(!plan_refresh_due(&quota, PlanCheck::Force, 501));
+        let (fresh, _) = quota_snapshot(&quota, Usage::Summary { kind:"team", tier:None }, 600);
+        assert!(quota_finished_after(&fresh, &Value::Null));
+        assert!(fresh["error_code"].is_null());
+    }
+
+    #[test]
+    fn summary_can_authorize_and_replace_percentages_without_reusing_old_plan() {
+        let mut account = json!({"id":"team","quota_profile":uuid::Uuid::new_v4().to_string(),
+            "quota":{"source":"official_cli","reported_tier":"Ultra","groups":[{"name":"old"}]}});
+        let summary = Usage::Summary { kind: "team", tier: None };
+        account["quota"] = quota_snapshot(&account["quota"], summary, 100).0;
+        assert!(quota_finished_after(&account["quota"], &Value::Null));
+        let view = account_view(&account, "");
+        assert_eq!(view["quota_authorized"], true);
+        assert_eq!(view["quota"]["summary_kind"], "team");
+        assert_eq!(view["quota"]["groups"], json!([]));
+        assert_eq!(view["quota"]["tier"], "");
+        assert_eq!(view["quota"]["error"], "");
+        let report = Usage::Report { groups: vec![json!("normal")], tier: Some("Pro".into()) };
+        account["quota"] = quota_snapshot(&account["quota"], report, 200).0;
+        let quota = &account_view(&account, "")["quota"];
+        assert!(quota["summary_kind"].is_null());
+        assert_eq!(quota["groups"], json!(["normal"]));
+        assert_eq!(quota["tier"], "Pro");
+    }
+
+    #[test]
+    fn official_reports_do_not_inherit_an_old_subscription() {
+        let mut account = json!({"id":"test","plan_type":"ultra-tier",
+            "quota":{"source":"official_cli","tier":"Google AI Ultra"}});
+        assert_eq!(account_view(&account, "")["quota"]["tier"], "");
+        for (tier, expected) in [(None, ""), (Some("Google AI Pro".to_string()), "Google AI Pro"), (None, "Google AI Pro")] {
+            let report = Usage::Report { groups: vec![], tier };
+            account["quota"] = quota_snapshot(&account["quota"], report, 45).0;
+            assert_eq!(account_view(&account, "")["quota"]["tier"], expected);
+        }
+    }
+
+    #[test]
+    fn independent_logins_have_separate_locks_and_reject_stale_checks() {
+        let first = uuid::Uuid::new_v4();
+        let second = uuid::Uuid::new_v4();
+        let lock = profile_activity(first);
+        let mut held = lock.lock().unwrap();
+        assert!(profile_activity(first).try_lock().is_err());
+        assert!(profile_activity(second).try_lock().is_ok());
+        let check = VerifiedLogin {
+            account: "demo".into(),
+            time: Instant::now() - Duration::from_secs(301),
+            revision: [None, None],
+        };
+        assert!(!check.matches("demo", first));
+        assert!(!check.matches("different", first));
+        held.verified = Some(check);
+        record_login_check(&mut held, first, &json!({"id":"demo","quota":{"error":"verification"}}));
+        assert!(held.verified.is_none());
+    }
+
+    #[test]
+    fn plan_checks_follow_manual_refresh_and_throttle_automatic_queries() {
+        let mut quota = json!({"tier":"Google AI Pro","tier_checked_at_ms":1000});
+        assert!(plan_refresh_due(&quota, PlanCheck::Force, 1001));
+        assert!(!plan_refresh_due(&quota, PlanCheck::Manual, 1001));
+        assert!(!plan_refresh_due(&quota, PlanCheck::Manual, 1000 + 3_600_000));
+        assert!(plan_refresh_due(&quota, PlanCheck::Manual, 1000 + 86_400_000));
+        assert!(!plan_refresh_due(&quota, PlanCheck::Automatic, 1001));
+        assert!(plan_refresh_due(&quota, PlanCheck::Automatic, 1000 + 86_400_000));
+        quota["tier"] = json!("");
+        assert!(plan_refresh_due(&quota, PlanCheck::Automatic, 1000 + 3_600_000));
+        quota["error"] = json!("verification");
+        assert!(!plan_refresh_due(&quota, PlanCheck::Force, 1001));
+    }
+
+    #[test]
     fn quota_view_keeps_verification_recovery_and_excludes_credentials() {
         let mut acc = json!({
             "id": "fixture-account",
@@ -2254,6 +2950,62 @@ mod account_identity_tests {
         json!({"current_id": "known", "accounts": [{"id": "known", "email": "demo@example.invalid",
             "label": "Custom label", "quota": {"groups": ["cached"]},
             "creds": {"email": "demo@example.invalid", "access_token": "new-access", "refresh_token": "new-refresh", "expiry_date": 2000}}]})
+    }
+
+    #[test]
+    fn shared_login_wins_over_legacy_and_file_even_if_the_legacy_slot_is_newer() {
+        let read = |slot| Ok(Some(NativeLogin {
+            slot,
+            blob: match slot {
+                LoginSlot::Unified => json!({"unified":true,"id_token_email":"demo@example.invalid",
+                    "token":{"refresh_token":"rotated"}}).to_string(),
+                LoginSlot::Legacy => json!({"token":{"refresh_token":"old"}}).to_string(),
+            },
+            revision: if slot == LoginSlot::Unified { 1 } else { 2 },
+        }));
+        let entry = preferred_login(read).unwrap().unwrap();
+        assert_eq!(entry.slot, LoginSlot::Unified);
+        let login = ide_creds_from_blob(&entry.blob).unwrap();
+        assert_eq!(login["email"], "demo@example.invalid");
+        let mut store = saved_store();
+        store["current_id"] = json!("legacy");
+        store["accounts"].as_array_mut().unwrap().push(json!({"id":"legacy","email":"old@example.invalid","creds":{"refresh_token":"old"}}));
+        let file = json!({"email":"old@example.invalid"});
+        assert_eq!(current_account_id(&store, &[Some(login), Some(file)]), Some("known"));
+        let legacy = preferred_login(|slot| if slot == LoginSlot::Unified { Ok(None) } else { read(slot) });
+        assert_eq!(legacy.unwrap().unwrap().slot, LoginSlot::Legacy);
+        assert!(preferred_login(|slot| if slot == LoginSlot::Unified { Err("access denied".into()) } else { read(slot) }).is_err());
+    }
+
+    #[test]
+    fn unreadable_native_login_cannot_be_treated_as_missing() {
+        let entry = NativeLogin { slot: LoginSlot::Unified, blob: "bad-json".into(), revision: 1 };
+        assert!(resolve_native_login(&entry).is_err());
+        let mut malformed = saved_store()["accounts"][0].clone();
+        malformed["creds"]["refresh_token"] = Value::Null;
+        assert!(switch_blob(&malformed, LoginSlot::Unified).is_err());
+    }
+
+    #[test]
+    fn switching_legacy_archives_to_unified_checks_account_and_preserves_native_fields() {
+        let mut account = saved_store()["accounts"][0].clone();
+        let raw = switch_blob(&account, LoginSlot::Unified).unwrap();
+        let mut native: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(native["unified"], true);
+        assert_eq!(native["id_token_email"], account["email"]);
+        assert_eq!(native["token"]["refresh_token"], account["creds"]["refresh_token"]);
+        native["writer_id"] = json!("fixture");
+        account["creds"]["_ide_blob"] = json!(native.to_string());
+        assert_eq!(switch_blob(&account, LoginSlot::Unified).unwrap(), native.to_string());
+        let legacy: Value = serde_json::from_str(&switch_blob(&account, LoginSlot::Legacy).unwrap()).unwrap();
+        assert!(legacy.get("unified").is_none() && legacy.get("writer_id").is_none());
+        assert_eq!(legacy["token"], native["token"]);
+        assert_eq!(legacy["id_token_email"], account["email"]);
+        native["id_token_email"] = json!("other@example.invalid");
+        account["creds"]["_ide_blob"] = json!(native.to_string());
+        assert!(switch_blob(&account, LoginSlot::Unified).is_err());
+        native["id_token"] = json!(id_token("demo@example.invalid"));
+        assert!(ide_creds_from_blob(&native.to_string()).is_none());
     }
 
     #[test]
