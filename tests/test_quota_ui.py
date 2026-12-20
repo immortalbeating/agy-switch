@@ -1050,6 +1050,17 @@ class QuotaUITests(unittest.TestCase):
         self.assertIn("99.8%", page.locator(".quota-summary").inner_text())
         self.assertEqual(page.locator(".q-info").count(), 0)
 
+    def test_official_team_notices_have_no_fake_meters(self):
+        for lang, theme in [("zh", "light"), ("en", "dark")]:
+            page, _ = self.open_ui([], width=320, lang=lang, theme=theme, quota_extra={
+                "tier": "Gemini Teams Standard", "summary_kind": "unspecified",
+                "notices": ["gemini_quota", "third_party_payg", "unknown"]})
+            self.assertEqual(page.locator(".tier-badge").inner_text(), "TEAM")
+            self.assertEqual(page.locator(".q-info-row").count(), 2)
+            self.assertIn("按量计费" if lang == "zh" else "Billed separately", page.locator(".q-info").inner_text())
+            self.assertEqual(page.locator("[role=progressbar]").count(), 0)
+            self.assertFalse(page.locator(".q-info").evaluate("e => e.scrollWidth > e.clientWidth"))
+
     def test_summary_does_not_infer_team_from_empty_groups(self):
         page, _ = self.open_ui([], width=320, lang="en", theme="dark",
             quota_extra={"summary_kind": "unspecified", "tier": ""})

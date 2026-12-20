@@ -88,7 +88,20 @@ fn parse_report(output: &[u8]) -> Result<Usage, String> {
             "antigravity starter quota" | "starter quota" => Some("starter"),
             _ => None,
         }).unwrap_or("unspecified");
-    Ok(Usage::Summary { kind, tier })
+    // Some Team responses contain just model-specific descriptions. Only
+    // translate recognized statements, never infer that overages are enabled.
+    let mut notices = Vec::new();
+    for group in groups {
+        let name = group["name"].as_str().unwrap_or("").trim();
+        let description = group["description"].as_str().unwrap_or("").trim();
+        let notice = match name {
+            "Gemini Models" if description.starts_with("Your Gemini usage draws from your quota, with optional pay-as-you-go overages managed by your administrator.") => "gemini_quota",
+            "Third-Party Models" if description.starts_with("Not included in base quota. Usage is billed pay-as-you-go.") => "third_party_payg",
+            _ => continue,
+        };
+        if !notices.contains(&notice) { notices.push(notice); }
+    }
+    Ok(Usage::Summary { kind, tier, notices })
 }
 
 fn cli_command(workdir: &Path) -> Result<Command, String> {
@@ -175,7 +188,7 @@ fn run_usage(mut command: Command) -> Result<UsageOutput, String> {
 
 pub enum Usage {
     Report { groups: Vec<Value>, tier: Option<String> },
-    Summary { kind: &'static str, tier: Option<String> },
+    Summary { kind: &'static str, tier: Option<String>, notices: Vec<&'static str> },
     // Only produced at first bind. Never accepted as a successful switch check.
     RetryRequired(String),
     VerificationRequired(Verification),
@@ -514,11 +527,23 @@ W1217 next line"#).unwrap();
             (json!({"groups":[{"name":"Unrecognized group","buckets":[{"window":"daily","count":3}]}]}), "unspecified", None),
         ] {
             let fixture = json!({"status":"SUCCESS","command":{"name":"usage","data":data}});
-            let Usage::Summary { kind, tier } = parse_report(&serde_json::to_vec(&fixture).unwrap()).unwrap()
+            let Usage::Summary { kind, tier, .. } = parse_report(&serde_json::to_vec(&fixture).unwrap()).unwrap()
                 else { panic!("expected an informational summary") };
             assert_eq!(kind, expected);
             assert_eq!(tier.as_deref(), expected_tier);
         }
+    }
+
+    #[test]
+    fn translates_only_official_model_notices_with_no_percentages() {
+        let fixture = json!({"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+            {"name":"Gemini Models","description":"Your Gemini usage draws from your quota, with optional pay-as-you-go overages managed by your administrator. Contact your administrator for usage details.","buckets":[]},
+            {"name":"Third-Party Models","description":"Not included in base quota. Usage is billed pay-as-you-go. Contact your administrator for access.","buckets":[]},
+            {"name":"Unknown","description":"ignore","buckets":[]}
+        ]}}});
+        let Usage::Summary { notices, .. } = parse_report(&serde_json::to_vec(&fixture).unwrap()).unwrap()
+            else { panic!("missing notices") };
+        assert_eq!(notices, ["gemini_quota", "third_party_payg"]);
     }
 
     #[test]

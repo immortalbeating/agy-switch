@@ -1163,6 +1163,7 @@ fn account_view(acc: &Value, current_id: &str) -> Value {
             "tier_checked_at_ms": q["tier_checked_at_ms"],
             "tier": tier,
             "summary_kind": q["summary_kind"],
+            "notices": q["notices"],
             "error": q.get("error").cloned().unwrap_or(json!("")),
             "error_code": q.get("error_code").and_then(Value::as_str).unwrap_or(""),
             "http_status": q.get("http_status").and_then(Value::as_u64),
@@ -1802,8 +1803,9 @@ fn quota_snapshot(previous: &Value, usage: Usage, checked: i64) -> (Value, Optio
     });
     let (groups, tier) = match usage {
         Usage::Report { groups, tier } => (groups, tier),
-        Usage::Summary { kind, tier } => {
+        Usage::Summary { kind, tier, notices } => {
             quota["summary_kind"] = json!(kind);
+            quota["notices"] = json!(notices);
             (Vec::new(), tier)
         }
         Usage::RetryRequired(error) => {
@@ -2834,7 +2836,7 @@ mod archived_quota_tests {
         assert!(quota["fetched_at"].is_null());
         assert_eq!(quota["error_code"], "QUOTA_RETRY_REQUIRED");
         assert!(!plan_refresh_due(&quota, PlanCheck::Force, 501));
-        let (fresh, _) = quota_snapshot(&quota, Usage::Summary { kind:"team", tier:None }, 600);
+        let (fresh, _) = quota_snapshot(&quota, Usage::Summary { kind:"team", tier:None, notices:vec![] }, 600);
         assert!(quota_finished_after(&fresh, &Value::Null));
         assert!(fresh["error_code"].is_null());
     }
@@ -2843,12 +2845,13 @@ mod archived_quota_tests {
     fn summary_can_authorize_and_replace_percentages_without_reusing_old_plan() {
         let mut account = json!({"id":"team","quota_profile":uuid::Uuid::new_v4().to_string(),
             "quota":{"source":"official_cli","reported_tier":"Ultra","groups":[{"name":"old"}]}});
-        let summary = Usage::Summary { kind: "team", tier: None };
+        let summary = Usage::Summary { kind: "team", tier: None, notices: vec!["gemini_quota"] };
         account["quota"] = quota_snapshot(&account["quota"], summary, 100).0;
         assert!(quota_finished_after(&account["quota"], &Value::Null));
         let view = account_view(&account, "");
         assert_eq!(view["quota_authorized"], true);
         assert_eq!(view["quota"]["summary_kind"], "team");
+        assert_eq!(view["quota"]["notices"], json!(["gemini_quota"]));
         assert_eq!(view["quota"]["groups"], json!([]));
         assert_eq!(view["quota"]["tier"], "");
         assert_eq!(view["quota"]["error"], "");
@@ -2856,6 +2859,7 @@ mod archived_quota_tests {
         account["quota"] = quota_snapshot(&account["quota"], report, 200).0;
         let quota = &account_view(&account, "")["quota"];
         assert!(quota["summary_kind"].is_null());
+        assert!(quota["notices"].is_null());
         assert_eq!(quota["groups"], json!(["normal"]));
         assert_eq!(quota["tier"], "Pro");
     }

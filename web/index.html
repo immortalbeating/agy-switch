@@ -911,6 +911,9 @@ button:disabled {
   border-radius: 8px;
 }
 .q-info strong { display: block; color: var(--ink); }
+.q-info-row { display: grid; grid-template-columns: 30% 1fr; gap: 8px; padding-block: 5px; }
+.q-info-row + .q-info-row { border-top: 1px solid var(--border); }
+.q-info-row b { color: var(--ink); font-weight: 600; }
 
 .q-error {
   color: var(--red);
@@ -1463,6 +1466,7 @@ const I18N = {
     week: "本周", fiveHour: "5小时", quotaGroup: "模型组", quotaRemaining: "剩余额度",
     quotaWindowAbsent: "无此时段额度", quotaEmpty: "额度未同步 — 点击刷新获取",
     quotaTeam: "Gemini 团队额度", quotaWorkspace: "Workspace AI 点数", quotaStarter: "Starter 基础额度",
+    quotaIncluded: "使用套餐额度，未提供余量", quotaThirdParty: "第三方模型", quotaExtra: "套餐外按量计费，需管理员开通",
     quotaSummaryOnly: "已同步 · 无百分比", quotaNoPct: "官方 CLI 未提供剩余百分比。可在 Antigravity 的「模型与用量」中查看详情。",
     quotaVerify: "Google 要求验证此账号。完成后请刷新额度。",
     quotaVerifyFallback: "Google 要求验证此账号。请刷新额度获取验证链接，或在官方 Antigravity 中完成验证。",
@@ -1545,6 +1549,7 @@ const I18N = {
     week: "Weekly", fiveHour: "5h", quotaGroup: "Model group", quotaRemaining: "Remaining quota",
     quotaWindowAbsent: "No quota for this window", quotaEmpty: "Quota not synced — click to refresh",
     quotaTeam: "Gemini Teams Quota", quotaWorkspace: "Workspace AI Credits", quotaStarter: "Antigravity Starter Quota",
+    quotaIncluded: "Included in plan. Remaining quota unavailable.", quotaThirdParty: "Third-party", quotaExtra: "Billed separately if enabled by your admin.",
     quotaSummaryOnly: "Synced · No percentage", quotaNoPct: "The CLI did not report a remaining percentage. See Models & Usage in Antigravity for details.",
     quotaVerify: "Google requires account verification. Refresh quota after completing it.",
     quotaVerifyFallback: "Refresh quota to request a new Google verification link, or verify your account in the official Antigravity app.",
@@ -1888,6 +1893,12 @@ function quotaHtml(q) {
     .filter(g => g && Array.isArray(g.buckets) && g.buckets.some(validBucket));
   if (!groups.length) {
     const info = quotaInfoLabel(q);
+    if (info && Array.isArray(q.notices)) {
+      const row = (label, detail) => `<div class="q-info-row"><b>${esc(label)}</b><span>${esc(detail)}</span></div>`;
+      const rows = (q.notices.includes("gemini_quota") ? row("Gemini", t("quotaIncluded")) : "")
+        + (q.notices.includes("third_party_payg") ? row(t("quotaThirdParty"), t("quotaExtra")) : "");
+      if (rows) return `<div class="q-info">${rows}</div>`;
+    }
     if (info) return `<div class="q-info"><strong>${esc(info)}</strong>${esc(t("quotaNoPct"))}</div>`;
     return `<div class="q-empty">${esc(t("quotaEmpty"))}</div>`;
   }

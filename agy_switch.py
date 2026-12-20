@@ -452,6 +452,7 @@ def account_view(acc, current_id):
             "error": q.get("error"), "models": q.get("models") or [],
             "groups": q.get("groups") or [],
             "summary_kind": q.get("summary_kind"),
+            "notices": q.get("notices") or [],
             "error_code": q.get("error_code") or "", "http_status": q.get("http_status"),
             "validation_url": (_safe_validation_url(q.get("validation_url"))
                                if q.get("http_status") == 403 and q.get("error_code") == "VALIDATION_REQUIRED" else ""),
