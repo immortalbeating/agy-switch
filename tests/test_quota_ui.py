@@ -586,6 +586,47 @@ class QuotaUITests(unittest.TestCase):
                 page.get_by_text('Renamed account', exact=True).wait_for()
                 self.assertEqual(page.locator('[data-account-id="4"] .acc-avatar').inner_html(), mark)
 
+    def test_move_first_leaves_active_pinned_and_preserves_other_cards(self):
+        page, payload = self.open_ui(shared_groups(), width=360)
+        payload["quota_profiles_supported"] = True
+        self.prepare_order_accounts(page, payload, ["3", "0", "2", "4", "1"])
+        page.set_viewport_size({"width": 360, "height": 565})
+        self.assertEqual(page.locator('.acc.current [data-action="move-first"]').count(), 0)
+        card = page.locator('[data-account-id="1"]')
+        card.locator(".acc-menu-toggle").click()
+        action = card.locator('[data-action="move-first"]')
+        self.assertEqual(action.inner_text(), "移至最前")
+        action.click()
+        page.wait_for_function("state.data.account_order.join() === '1,3,2,0,4' && !ui.orderSaving")
+        self.assertEqual(self.card_order(page), ["2", "1", "3", "0", "4"])
+        self.assertEqual(payload["current_id"], "2")
+        self.assertEqual(len(self.order_requests), 1)
+        self.assertGreaterEqual(card.bounding_box()["y"], page.locator(".header-wrap").bounding_box()["height"] - 1)
+        page.reload()
+        card.wait_for()
+        self.assertEqual(self.card_order(page), ["2", "1", "3", "0", "4"])
+        card.locator(".acc-menu-toggle").click()
+        self.assertTrue(action.is_disabled())
+
+    def test_move_first_without_active_and_failed_save(self):
+        page, payload = self.open_ui([], theme="dark", lang="en")
+        self.prepare_order_accounts(page, payload)
+        payload["current_id"] = None
+        for account in payload["accounts"]:
+            account["current"] = False
+        page.reload()
+        card = page.locator('[data-account-id="4"]')
+        self.order_failure = True
+        card.locator(".acc-menu-toggle").click()
+        card.get_by_role("menuitem", name="Move to top").click()
+        page.locator("#toast.err").wait_for()
+        self.assertEqual(self.card_order(page), ["0", "1", "2", "3", "4"])
+        self.order_failure = False
+        card.locator(".acc-menu-toggle").click()
+        card.get_by_role("menuitem", name="Move to top").click()
+        page.wait_for_function("state.data.account_order?.[0] === '4' && !ui.orderSaving")
+        self.assertEqual(self.card_order(page), ["4", "0", "1", "2", "3"])
+
     def test_custom_order_survives_reload_and_switch_without_reordering_store(self):
         page, payload = self.open_ui(three_groups())
         self.prepare_order_accounts(page, payload, ['3', '2', '0', '4', '1'])

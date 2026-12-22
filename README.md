@@ -6,10 +6,10 @@ Antigravity 账号切换 + 额度监控的桌面工具。前端为单文件 HTML
 
 Windows x64 可直接从 [GitHub Release](https://github.com/immortalbeating/agy-switch/releases/latest) 下载：
 
-- [安装版](https://github.com/immortalbeating/agy-switch/releases/download/v1.4.0/agy-switch-1.4.0-windows-x64-setup.exe)：运行安装程序，按向导完成安装
-- [便携版](https://github.com/immortalbeating/agy-switch/releases/download/v1.4.0/agy-switch-1.4.0-windows-x64-portable.zip)：解压后运行 `agy-switch.exe`，无需安装
+- [安装版](https://github.com/immortalbeating/agy-switch/releases/download/v1.4.1/agy-switch-1.4.1-windows-x64-setup.exe)：运行安装程序，按向导完成安装
+- [便携版](https://github.com/immortalbeating/agy-switch/releases/download/v1.4.1/agy-switch-1.4.1-windows-x64-portable.zip)：解压后运行 `agy-switch.exe`，无需安装
 
-当前源码版本为 **1.4.0**，变更见 [更新日志](CHANGELOG.md)。
+当前源码版本为 **1.4.1**，变更见 [更新日志](CHANGELOG.md)。
 
 首次使用推荐「添加账号 → 官方登录」，只需在官方终端完成一次登录即可建档并绑定额度。此流程无需配置私有 OAuth 客户端。账号库和偏好均保存在 `~/.agy-switch/`。官方登录与实时额度查询需要 Antigravity CLI 1.5.22 或更新版本。
 
@@ -36,6 +36,7 @@ Windows x64 可直接从 [GitHub Release](https://github.com/immortalbeating/agy
 | 顶部更多 → 启动/关闭 Antigravity | 根据运行状态显示相应操作 |
 | 顶部更多 → 重启 Antigravity | 切换后需重启 IDE 生效；可在设置中勾选"切换后自动重启" |
 | 账号更多 → 重命名 | 修改账号备注（默认备注为邮箱） |
+| 账号更多 → 移至最前 | 移到当前账号正下方，无当前账号时移到第一位。仅保存顺序，不切换登录 |
 | 拖动账号头像 | 拖动整张卡片，按蓝色落点线调整非当前账号顺序；当前账号固定置顶 |
 | 账号更多 → 上移 / 下移 | 精确调整顺序；聚焦头像时也可用 Alt+↑ / ↓ |
 | 账号更多 → 导出凭据 | 原生"另存为"对话框，导出该账号的 oauth_creds.json |

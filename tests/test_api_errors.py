@@ -23,6 +23,18 @@ class AccountQuotaTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.home.cleanup()
 
+    def test_legacy_numbered_title_and_explicit_label(self):
+        store = {"accounts": []}
+        creds = {"email": "team@example.invalid"}
+        acc = self.app.upsert_account(store, creds)
+        self.assertEqual(acc["label"], creds["email"])
+        acc["label"] = "账号 10"
+        acc.pop("custom_label")
+        self.assertEqual(self.app.account_view(acc, "")["label"], creds["email"])
+        self.assertEqual(acc["label"], "账号 10")
+        self.app.upsert_account(store, creds, "账号 10")
+        self.assertEqual(self.app.account_view(acc, "")["label"], "账号 10")
+
     def test_account_view_preserves_safe_diagnostics_without_credentials(self):
         url = "https://accounts.google.com/v3/signin/continue?x=1"
         acc = {"id": "test", "creds": {"access_token": "private-token"}, "private": "private-value", "quota": {"tier": "Pro", "error_code": "VALIDATION_REQUIRED", "http_status": 403, "validation_url": url}}

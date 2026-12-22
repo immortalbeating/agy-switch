@@ -18,6 +18,7 @@ AGY·SWITCH — Antigravity 账号切换 + 额度监控（本地精简版）
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -31,7 +32,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.4.1"
 HOME = Path.home()
 GEMINI_DIR = HOME / ".gemini"
 LIVE_CREDS = GEMINI_DIR / "oauth_creds.json"
@@ -191,6 +192,7 @@ def find_account(store, **kw):
 
 def upsert_account(store, creds, label=None):
     """按 email 去重地把一份凭据收入账号库，返回账号。"""
+    label = (label or "").strip()
     email = (creds.get("email") or "").strip()
     idx, acc = find_account(store, email=email) if email else (-1, None)
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -198,6 +200,7 @@ def upsert_account(store, creds, label=None):
         acc = {
             "id": uuid.uuid4().hex[:8],
             "label": label or email or f"账号 {datetime.now().strftime('%m-%d %H:%M')}",
+            "custom_label": bool(label),
             "email": email or None,
             "plan_type": creds.get("plan_type") or "",
             "added_at": now,
@@ -212,6 +215,7 @@ def upsert_account(store, creds, label=None):
             acc["plan_type"] = creds["plan_type"]
         if label:
             acc["label"] = label
+            acc["custom_label"] = True
     return acc
 
 
@@ -306,7 +310,7 @@ class OAuthCallback(BaseHTTPRequestHandler):
                 creds["id_token"] = tok["id_token"]
             with _LOCK:
                 store = load_store()
-                acc = upsert_account(store, creds, label=email or None)
+                acc = upsert_account(store, creds)
                 save_store(store)
             self._page(True, f"登录成功：{email or '账号已添加'}")
         except Exception as e:
@@ -441,9 +445,12 @@ def restart_ide():
 
 def account_view(acc, current_id):
     q = acc.get("quota") or {}
+    title = (acc.get("label") or "").strip()
+    if not title or (not acc.get("custom_label") and re.fullmatch(r"账号 [1-9][0-9]*", title)):
+        title = acc.get("email") or title
     tier = q.get("reported_tier") if q.get("source") == "official_cli" else q.get("tier") or acc.get("plan_type")
     return {
-        "id": acc["id"], "label": acc.get("label"), "email": acc.get("email"),
+        "id": acc["id"], "label": title, "email": acc.get("email"),
         "plan_type": acc.get("plan_type"), "notch": acc.get("notch"),
         "added_at": acc.get("added_at"), "current": acc["id"] == current_id,
         "quota": {
@@ -571,6 +578,7 @@ class Handler(BaseHTTPRequestHandler):
                     label = (body.get("label") or "").strip()
                     if label:
                         acc["label"] = label
+                        acc["custom_label"] = True
                         save_store(store)
                     return self._json(account_view(acc, store["current_id"]))
 

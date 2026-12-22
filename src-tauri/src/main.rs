@@ -352,7 +352,7 @@ fn build_tray_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<ta
     });
     for acc in accounts {
         let id = acc["id"].as_str().unwrap_or("").to_string();
-        let name = acc["label"].as_str().unwrap_or("").to_string();
+        let name = account_title(&acc);
         if id.is_empty() {
             continue;
         }
@@ -829,8 +829,21 @@ fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Secs, false)
 }
 
+// Old desktop archives used "账号 N" for an unspecified label. Resolve that
+// placeholder for display only, without rewriting the archive on startup.
+fn account_title(account: &Value) -> &str {
+    let label = account["label"].as_str().unwrap_or("").trim();
+    let numbered = label.strip_prefix("账号 ").is_some_and(|n|
+        !n.is_empty() && !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit()));
+    if label.is_empty() || (numbered && account["custom_label"] != true) {
+        return login_email(account).unwrap_or(label);
+    }
+    label
+}
+
 /// 按 email 去重地把一份凭据收入账号库，返回账号
 fn upsert_account(store: &mut Value, creds: Value, label: Option<&str>) -> Value {
+    let label = label.map(str::trim).filter(|s| !s.is_empty());
     let email = creds
         .get("email")
         .and_then(|e| e.as_str())
@@ -857,9 +870,8 @@ fn upsert_account(store: &mut Value, creds: Value, label: Option<&str>) -> Value
                 }
             }
             if let Some(l) = label {
-                if !l.is_empty() {
-                    a["label"] = json!(l);
-                }
+                a["label"] = json!(l);
+                a["custom_label"] = json!(true);
             }
             a.clone()
         }
@@ -869,11 +881,13 @@ fn upsert_account(store: &mut Value, creds: Value, label: Option<&str>) -> Value
                 let u = uuid::Uuid::new_v4().simple().to_string();
                 u[..8].to_string()
             };
-            // 默认备注用「账号 N」——邮箱已有单独一行，不做备注
-            let default_label = format!("账号 {}", n + 1);
+            let title = label.map(str::to_owned).unwrap_or_else(|| {
+                if email.is_empty() { format!("账号 {}", n + 1) } else { email.clone() }
+            });
             let acc = json!({
                 "id": id,
-                "label": label.filter(|s| !s.is_empty()).unwrap_or(&default_label),
+                "label": title,
+                "custom_label": label.is_some(),
                 "email": if email.is_empty() { Value::Null } else { json!(email) },
                 "plan_type": creds.get("plan_type").cloned().unwrap_or(json!("")),
                 "added_at": now_iso(),
@@ -1150,7 +1164,7 @@ fn account_view(acc: &Value, current_id: &str) -> Value {
     }.unwrap_or("");
     json!({
         "id": acc.get("id").cloned().unwrap_or(Value::Null),
-        "label": acc.get("label").cloned().unwrap_or(Value::Null),
+        "label": account_title(acc),
         "email": acc.get("email").cloned().unwrap_or(Value::Null),
         "plan_type": acc.get("plan_type").cloned().unwrap_or(json!("")),
         "notch": acc.get("notch").cloned().unwrap_or(json!("#e8a33d")),
@@ -1401,7 +1415,7 @@ fn exchange_and_store(code: &str, redirect_uri: &str) -> Result<String, String> 
     }
     let _guard = lock_store();
     let mut store = checked_store()?;
-    upsert_account(&mut store, creds, if email.is_empty() { None } else { Some(email.as_str()) });
+    upsert_account(&mut store, creds, None);
     save_store(&store)?;
     Ok(if email.is_empty() { "账号已添加".into() } else { email })
 }
@@ -2243,6 +2257,7 @@ fn route(method: &Method, path: &str, body: &Value) -> (u16, String) {
             };
             if !label.is_empty() {
                 store["accounts"][idx]["label"] = json!(label);
+                store["accounts"][idx]["custom_label"] = json!(true);
                 if let Err(error) = save_store(&store) { return err_resp(500, &error); }
                 drop(guard);
                 refresh_tray();
@@ -2410,8 +2425,9 @@ fn reconcile_snapshot_account(store: &mut Value, mut creds: Value, label: Option
         if stored_access_missing || incoming_expiry >= stored_expiry {
             acc["creds"] = creds;
         }
-        if let Some(label) = label.filter(|s| !s.is_empty()) {
+        if let Some(label) = label.map(str::trim).filter(|s| !s.is_empty()) {
             acc["label"] = json!(label);
+            acc["custom_label"] = json!(true);
         }
         return acc.get("id").cloned();
     }
@@ -2709,12 +2725,29 @@ mod archived_quota_tests {
     use super::*;
 
     #[test]
+    fn email_replaces_only_default_titles_and_preserves_manual_labels() {
+        let mut store = json!({"accounts":[], "current_id":null});
+        let creds = json!({"email":"team@example.invalid", "refresh_token":"new"});
+        let created = upsert_account(&mut store, creds.clone(), Some("  "));
+        assert_eq!(created["label"], "team@example.invalid");
+        let old = json!({"label":"账号 10", "email":"team@example.invalid"});
+        assert_eq!(account_view(&old, "")["label"], "team@example.invalid");
+        assert_eq!(old["label"], "账号 10");
+        assert_eq!(account_title(&json!({"label":"账号 10"})), "账号 10");
+        assert_eq!(account_title(&json!({"label":"账号 10 备用", "email":"x@y"})), "账号 10 备用");
+        upsert_account(&mut store, creds.clone(), Some("账号 10"));
+        let renamed = upsert_account(&mut store, creds, None);
+        assert_eq!(account_title(&renamed), "账号 10");
+    }
+
+    #[test]
     fn official_add_resolves_a_unique_card_and_does_not_switch_accounts() {
         let mut store = json!({"current_id":"old","accounts":[
             {"id":"old","email":"old@example.invalid","creds":{"refresh_token":"old"}}
         ]});
         let login = json!({"email":"new@example.invalid","refresh_token":"new","access_token":"fixture"});
         assert_eq!(official_login_index(&mut store, login.clone()).unwrap(), 1);
+        assert_eq!(store["accounts"][1]["label"], "new@example.invalid");
         store["accounts"][1]["label"] = json!("keep");
         let id = store["accounts"][1]["id"].clone();
         let mut renewed = login.clone();
